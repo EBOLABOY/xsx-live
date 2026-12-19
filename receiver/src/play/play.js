@@ -1,0 +1,193 @@
+(() => {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const video = $('video');
+  const statusEl = $('status');
+  const statsEl = $('stats');
+  const token = new URLSearchParams(location.search).get('token') || '';
+  const BTN = { NEXUS: 2, MENU: 4, VIEW: 8, A: 16, B: 32, X: 64, Y: 128, UP: 256, DOWN: 512, LEFT: 1024, RIGHT: 2048, LB: 4096, RB: 8192, LS: 16384, RS: 32768 };
+  const PAD_MAP = { 0: BTN.A, 1: BTN.B, 2: BTN.X, 3: BTN.Y, 4: BTN.LB, 5: BTN.RB, 8: BTN.VIEW, 9: BTN.MENU, 10: BTN.LS, 11: BTN.RS, 12: BTN.UP, 13: BTN.DOWN, 14: BTN.LEFT, 15: BTN.RIGHT, 16: BTN.NEXUS };
+  const KEY_BTN = { KeyJ: BTN.A, KeyK: BTN.B, KeyU: BTN.X, KeyI: BTN.Y, KeyQ: BTN.LB, KeyE: BTN.RB, KeyV: BTN.VIEW, KeyM: BTN.MENU, KeyT: BTN.UP, KeyG: BTN.DOWN, KeyF: BTN.LEFT, KeyH: BTN.RIGHT };
+  const KEY_AXIS = { KeyA: 'lx-', KeyD: 'lx+', KeyW: 'ly-', KeyS: 'ly+', ArrowLeft: 'rx-', ArrowRight: 'rx+', ArrowUp: 'ry-', ArrowDown: 'ry+' };
+  const PREVENT = new Set(['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyT', 'KeyG', 'KeyF', 'KeyH']);
+
+  let pc = null, dc = null, inputOpen = false, connected = false, destroyed = false;
+  let lastStats = null, lastBytes = 0, lastPacketsLost = 0, lastTs = 0;
+  let mouseDx = 0, mouseDy = 0, locked = false;
+  const keys = Object.create(null);
+
+  function setStatus(text, cls) { statusEl.textContent = text; statusEl.className = cls || ''; }
+
+  function waitIce(p, timeoutMs) {
+    return new Promise((resolve) => {
+      if (p.iceGatheringState === 'complete') return resolve();
+      const done = () => { p.removeEventListener('icegatheringstatechange', on); resolve(); };
+      const on = () => { if (p.iceGatheringState === 'complete') done(); };
+      p.addEventListener('icegatheringstatechange', on);
+      setTimeout(done, timeoutMs);
+    });
+  }
+
+  async function connect() {
+    if (pc) { try { pc.close(); } catch (_) {} }
+    inputOpen = false; connected = false; lastBytes = 0; lastPacketsLost = 0; lastTs = 0;
+    setStatus('正在建立 WebRTC…', 'warn');
+    pc = new RTCPeerConnection({ iceServers: [] });
+    const vtx = pc.addTransceiver('video', { direction: 'recvonly' });
+    const atx = pc.addTransceiver('audio', { direction: 'recvonly' });
+    try {
+      const vc = RTCRtpReceiver.getCapabilities('video');
+      if (vc) { const h264 = vc.codecs.filter((c) => c.mimeType === 'video/H264'); if (h264.length) vtx.setCodecPreferences(h264); }
+      const ac = RTCRtpReceiver.getCapabilities('audio');
+      if (ac) { const opus = ac.codecs.filter((c) => c.mimeType === 'audio/opus'); if (opus.length) atx.setCodecPreferences(opus); }
+    } catch (_) {}
+    dc = pc.createDataChannel('input', { ordered: false, maxRetransmits: 0 });
+    dc.onopen = () => { inputOpen = true; refreshStatus(); };
+    dc.onclose = () => { inputOpen = false; refreshStatus(); };
+    pc.ontrack = (ev) => { video.srcObject = ev.streams[0] || new MediaStream([ev.track]); video.play().catch(() => {}); };
+    pc.onconnectionstatechange = () => {
+      connected = pc.connectionState === 'connected';
+      if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected' || pc.connectionState === 'closed') {
+        setStatus('连接已断开：' + pc.connectionState, 'bad');
+      } else refreshStatus();
+    };
+    try {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await waitIce(pc, 1500);
+      const resp = await fetch('/play/offer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/sdp', 'X-Play-Token': token },
+        body: pc.localDescription.sdp,
+      });
+      if (!resp.ok) { setStatus('协商失败：' + (await resp.text()), 'bad'); return; }
+      const answer = await resp.text();
+      await pc.setRemoteDescription({ type: 'answer', sdp: answer });
+      refreshStatus();
+    } catch (e) {
+      setStatus('连接出错：' + e, 'bad');
+    }
+  }
+
+  function refreshStatus() {
+    if (!pc) return;
+    const s = pc.connectionState;
+    if (s === 'connected') {
+      if (video.videoWidth > 0) setStatus('已连接 · 正在游玩', 'ok');
+      else setStatus('已连接 · 等待 Xbox 画面…', 'warn');
+    } else if (s === 'connecting' || s === 'new') setStatus('正在建立 WebRTC…', 'warn');
+  }
+
+  function deadzone(v, dz) {
+    const a = Math.abs(v);
+    if (a < dz) return 0;
+    return Math.sign(v) * Math.min(1, (a - dz) / (1 - dz));
+  }
+  function axis(v) { return Math.max(-32767, Math.min(32767, Math.round(v * 32767))); }
+
+  function buildInput() {
+    let b = 0, lx = 0, ly = 0, rx = 0, ry = 0, lt = 0, rt = 0;
+    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+    let pad = null;
+    for (const p of pads) { if (p && p.connected) { pad = p; break; } }
+    if (pad) {
+      for (const [idx, bit] of Object.entries(PAD_MAP)) {
+        const btn = pad.buttons[Number(idx)];
+        if (btn && (btn.pressed || btn.value > 0.5)) b |= bit;
+      }
+      const lv = pad.buttons[6], rv = pad.buttons[7];
+      lt = Math.round((lv ? lv.value : 0) * 65535);
+      rt = Math.round((rv ? rv.value : 0) * 65535);
+      lx = axis(deadzone(pad.axes[0] || 0, 0.08));
+      ly = axis(deadzone(pad.axes[1] || 0, 0.08));
+      rx = axis(deadzone(pad.axes[2] || 0, 0.08));
+      ry = axis(deadzone(pad.axes[3] || 0, 0.08));
+    }
+    for (const [code, bit] of Object.entries(KEY_BTN)) if (keys[code]) b |= bit;
+    if (keys.KeyZ) lt = 65535;
+    if (keys.KeyC) rt = 65535;
+    let kx = 0, ky = 0, krx = 0, kry = 0;
+    for (const [code, dir] of Object.entries(KEY_AXIS)) {
+      if (!keys[code]) continue;
+      if (dir === 'lx-') kx -= 1; else if (dir === 'lx+') kx += 1;
+      else if (dir === 'ly-') ky -= 1; else if (dir === 'ly+') ky += 1;
+      else if (dir === 'rx-') krx -= 1; else if (dir === 'rx+') krx += 1;
+      else if (dir === 'ry-') kry -= 1; else if (dir === 'ry+') kry += 1;
+    }
+    if (kx || ky) { lx = axis(kx); ly = axis(ky); }
+    if (krx || kry) { rx = axis(krx); ry = axis(kry); }
+    if (locked) {
+      const mrx = Math.max(-1, Math.min(1, mouseDx / 18));
+      const mry = Math.max(-1, Math.min(1, mouseDy / 18));
+      if (mrx || mry) { rx = axis(mrx); ry = axis(mry); }
+      mouseDx = 0; mouseDy = 0;
+      if (mouseState.left) rt = 65535;
+      if (mouseState.right) lt = 65535;
+    }
+    return { b, lx, ly, rx, ry, lt, rt };
+  }
+  const mouseState = { left: false, right: false };
+
+  setInterval(() => {
+    if (!dc || dc.readyState !== 'open') return;
+    if (dc.bufferedAmount > 2048) return;
+    try { dc.send(JSON.stringify(buildInput())); } catch (_) {}
+  }, 16);
+
+  setInterval(async () => {
+    if (!pc || pc.connectionState !== 'connected') return;
+    try {
+      const report = await pc.getStats();
+      let out = { fps: 0, kbps: 0, loss: 0, rtt: null, w: video.videoWidth, h: video.videoHeight };
+      report.forEach((s) => {
+        if (s.type === 'inbound-rtp' && s.kind === 'video') {
+          out.fps = Math.round(s.framesPerSecond || 0);
+          out.loss = s.packetsLost || 0;
+          out.w = s.frameWidth || out.w; out.h = s.frameHeight || out.h;
+          const now = performance.now();
+          if (lastTs && s.bytesReceived >= lastBytes) out.kbps = Math.round(((s.bytesReceived - lastBytes) * 8) / (now - lastTs));
+          lastBytes = s.bytesReceived; lastTs = now;
+        }
+        if (s.type === 'candidate-pair' && s.state === 'succeeded' && (s.nominated || s.selected)) {
+          if (typeof s.currentRoundTripTime === 'number') out.rtt = Math.round(s.currentRoundTripTime * 1000);
+        }
+      });
+      refreshStatus();
+      const pad = navigator.getGamepads ? Array.from(navigator.getGamepads()).find((p) => p && p.connected) : null;
+      statsEl.textContent =
+        `画面 ${out.w}×${out.h} · ${out.fps} fps · ${out.kbps} kbps\n` +
+        `丢包 ${out.loss} · RTT ${out.rtt === null ? '—' : out.rtt + ' ms'} · 输入 ${pad ? '手柄' : '键盘'}${locked ? '+鼠标' : ''}${inputOpen ? '' : '（通道未开）'}`;
+    } catch (_) {}
+  }, 1000);
+
+  window.addEventListener('keydown', (e) => {
+    keys[e.code] = true;
+    if (PREVENT.has(e.code)) e.preventDefault();
+  });
+  window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+  window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+
+  document.addEventListener('pointerlockchange', () => {
+    locked = document.pointerLockElement === video;
+    $('lock').textContent = locked ? '退出鼠标视角' : '鼠标视角';
+  });
+  document.addEventListener('mousemove', (e) => {
+    if (!locked) return;
+    mouseDx += e.movementX; mouseDy += e.movementY;
+  });
+  document.addEventListener('mousedown', (e) => { if (locked) { if (e.button === 0) mouseState.left = true; if (e.button === 2) mouseState.right = true; } });
+  document.addEventListener('mouseup', (e) => { if (e.button === 0) mouseState.left = false; if (e.button === 2) mouseState.right = false; });
+  document.addEventListener('contextmenu', (e) => { if (locked) e.preventDefault(); });
+
+  $('sound').onclick = () => { video.muted = !video.muted; $('sound').textContent = video.muted ? '开启声音' : '静音'; video.play().catch(() => {}); };
+  $('fs').onclick = () => { if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen().catch(() => {}); };
+  $('lock').onclick = () => { if (document.pointerLockElement) document.exitPointerLock(); else { try { const r = video.requestPointerLock(); if (r && r.catch) r.catch(() => {}); } catch (_) {} } };
+  $('helpbtn').onclick = () => { const h = $('help'); h.style.display = h.style.display === 'block' ? 'none' : 'block'; };
+  $('reconnect').onclick = () => { connect(); };
+  video.addEventListener('loadedmetadata', refreshStatus);
+  window.addEventListener('beforeunload', () => { destroyed = true; try { pc && pc.close(); } catch (_) {} });
+
+  window.__xsx = () => ({ state: pc && pc.connectionState, ice: pc && pc.iceConnectionState, dc: dc && dc.readyState, video: [video.videoWidth, video.videoHeight], stats: statsEl.textContent });
+  if (!token) setStatus('缺少 token：请在地址后加 ?token=…', 'bad');
+  else connect();
+})();

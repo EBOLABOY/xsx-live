@@ -6,3 +6,4 @@ pub mod relay;
 pub mod health;
 pub mod control;
 pub mod dashboard;
+pub mod play;

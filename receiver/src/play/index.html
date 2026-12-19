@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XSX 远程游玩</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #e8e8e8; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden; }
+  #stage { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  video { width: 100%; height: 100%; object-fit: contain; background: #000; outline: none; }
+  #hud { position: fixed; left: 12px; top: 12px; max-width: min(560px, 92vw); padding: 10px 12px; border-radius: 10px; background: rgba(16,16,18,.72); backdrop-filter: blur(6px); border: 1px solid rgba(255,255,255,.12); }
+  #status { font-weight: 600; }
+  #stats { margin-top: 4px; color: #a8b0b8; font-variant-numeric: tabular-nums; white-space: pre-line; }
+  #help { position: fixed; right: 12px; bottom: 12px; max-width: min(360px, 92vw); padding: 8px 10px; border-radius: 10px; background: rgba(16,16,18,.66); border: 1px solid rgba(255,255,255,.1); color: #9aa3ad; font-size: 12px; display: none; white-space: pre-line; }
+  #bar { position: fixed; left: 12px; bottom: 12px; display: flex; gap: 8px; flex-wrap: wrap; }
+  button { background: #1f2328; color: #e8e8e8; border: 1px solid rgba(255,255,255,.16); border-radius: 8px; padding: 8px 12px; font: inherit; cursor: pointer; }
+  button:hover { background: #2a3038; }
+  .ok { color: #6ee7a8; } .warn { color: #f6c177; } .bad { color: #ff7b72; }
+</style>
+</head>
+<body>
+<div id="stage"><video id="video" autoplay playsinline muted></video></div>
+<div id="hud">
+  <div id="status">正在连接…</div>
+  <div id="stats"></div>
+</div>
+<div id="bar">
+  <button id="sound" type="button">开启声音</button>
+  <button id="fs" type="button">全屏</button>
+  <button id="lock" type="button">鼠标视角</button>
+  <button id="helpbtn" type="button">按键说明</button>
+  <button id="reconnect" type="button">重连</button>
+</div>
+<div id="help">手柄：直接插到电脑上即可（浏览器 Gamepad API，需 HTTPS 页面）。
+键盘：WASD 左摇杆 · 方向键 右摇杆
+J=A K=B U=X I=Y · Q=LB E=RB · Z=LT C=RT
+T/G/F/H=十字键上/下/左/右 · V=View M=Menu
+鼠标视角：点击“鼠标视角”锁定后移动鼠标控制右摇杆，左键=RT，右键=LT，Esc 退出。</div>
+<script src="/play.js"></script>
+</body>
+</html>

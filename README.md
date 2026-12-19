@@ -155,6 +155,24 @@ docker compose logs -f receiver
 
 ---
 
+## 🎮 直连 WebRTC 远程游玩（最低延迟 + 输入注入）
+
+除直播用的 RTMP → SRS → HTTP-FLV 链路外，接收端还内置了第二条**点对点 WebRTC 播放链路**：把从 Xbox 收到的 H.264 / Opus 帧**原样**转发给浏览器（不经 FFmpeg、不经 RTMP、不经 SRS、零转封装），浏览器端通过不可靠 DataChannel 回传手柄/键鼠状态，由接收端编码成 38 字节 Xbox 手柄包注入原串流会话。
+
+```
+浏览器 ──HTTPS POST /play/offer──▶ xsx-receiver (:8443)
+   ▲                                   │  str0m 第二路 WebRTC（UDP 8443，同端口复用）
+   └──── H.264 / Opus 直转 ◀───────────┤  媒体 socket 绑定接入侧本地 GUA
+   └──── input DataChannel ───────────▶└─▶ 16ms 节流 → encode_gamepad → Xbox
+```
+
+* **访问地址**：`https://xsx.izlx.de:8443/?token=<play_token>`（`xsx-u` = 联通线路、`xsx-m` = 移动线路，`xsx` 为双栈轮询）
+* **Token**：首次启动自动生成到 `STATE_DIR/play_token`（或通过 `PLAY_TOKEN` 指定），信令 `POST /play/offer` 需带 `X-Play-Token`。
+* **HTTPS**：当 `STATE_DIR/tls/fullchain.pem` 与 `privkey.pem` 存在时自动启用 TLS（否则退回 HTTP）；证书由 acme.sh 通过 deSEC DNS-01 签发 `*.izlx.de` 通配符证书并自动续期，重载后强制重建容器。
+* **输入**：支持浏览器 Gamepad API（需 HTTPS 安全上下文）、键盘映射（WASD 左摇杆、方向键右摇杆、J/K/U/I = A/B/X/Y、Q/E = LB/RB、Z/C = LT/RT、T/G/F/H 十字键、V/M = View/Menu）、鼠标视角（指针锁定，左键 RT、右键 LT）。
+* **码流直通**：视频直接以 Annex-B H.264 帧交给 str0m 打包，音频为原始 Opus 包；浏览器需支持 H.264 与 Opus（Chrome/Edge/Safari 均可）。
+* **媒体回程**：`/play/offer` 根据 TCP 连接的本端地址（即浏览器接入的前缀：联通或移动）绑定 UDP 8443 媒体 socket，保证回程从同一 WAN 出口发出。
+
 ## ⚙️ 环境变量说明
 
 | 变量名 | 默认值 | 描述 |
@@ -165,7 +183,10 @@ docker compose logs -f receiver
 | `MEDIA_HTTP_BASE`| `http://127.0.0.1:8888` | 客户端访问的 HTTP-FLV/Web 播放器根路径 |
 | `OUTPUT_RTMP` | `rtmp://127.0.0.1:1935/live/xsx` | 接收器推流至 SRS 的目标 RTMP 地址 |
 | `XBOX_AUTH_FILE` | `/auth/session.json` | 容器内认证凭据挂载路径 |
-| `STATE_DIR` | `/state` | 容器内状态与控制文件落盘目录 |
+| `STATE_DIR` | `/state` | 容器内状态与控制文件落盘目录（含 `play_token`、`tls/`） |
+| `PLAY_BIND` | `[::]:8443` | 直连播放/信令监听地址（TCP，媒体复用同端口 UDP） |
+| `PLAY_TOKEN` | 空（自动生成） | 覆盖 `play_token` 的固定访问令牌 |
+| `PLAY_TLS_CERT` / `PLAY_TLS_KEY` | `$STATE_DIR/tls/{fullchain,privkey}.pem` | 覆盖 HTTPS 证书与私钥路径 |
 
 ---
 
