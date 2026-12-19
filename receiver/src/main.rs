@@ -2,6 +2,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use std::{
     net::{IpAddr, SocketAddr, UdpSocket as StdUdpSocket},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use str0m::channel::{ChannelConfig, ChannelId};
@@ -67,13 +68,24 @@ async fn main() -> Result<()> {
     });
     let initial = xsx_native::control::ControlState::load().context("Control state")?;
     let (control_tx, mut control) = tokio::sync::watch::channel(initial);
+    // Opening the play page turns streaming on automatically when paused.
+    let auto_tx = control_tx.clone();
+    let auto_enable: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let cur = auto_tx.borrow().clone();
+        if cur.enabled { return; }
+        let next = cur.apply(xsx_native::control::Action::Start);
+        if next.save().is_ok() {
+            auto_tx.send_replace(next.clone());
+            println!("AUTO_ENABLE enabled=true revision={}", next.revision);
+        }
+    });
     xsx_native::dashboard::start(control_tx).await?;
 
     // Fan-out of received media to direct WebRTC play sessions, plus the
     // signal path (browser input / keyframe requests) back into this loop.
     let (media_tx, _) = broadcast::channel::<Media>(128);
     let (signal_tx, mut signal_rx) = mpsc::channel::<Signal>(256);
-    let hub = PlayHub::new(media_tx.clone(), signal_tx);
+    let hub = PlayHub::new(media_tx.clone(), signal_tx, auto_enable);
     play::start(hub.clone()).await?;
 
     loop {

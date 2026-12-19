@@ -24,7 +24,12 @@ use std::{fs::File, io::BufReader};
 use tokio_rustls::TlsAcceptor;
 use crate::rtc::input::GamepadFrame;
 
-pub const PLAY_PORT: u16 = 8443;
+pub const PLAY_PORT: u16 = 443;
+/// WebRTC media stays on 8443: Chromium ignores remote ICE candidates on
+/// UDP port 443 (it treats 443 as HTTPS-only for ICE), so signaling and
+/// media must use different ports.
+pub const MEDIA_PORT: u16 = 8443;
+const REDIRECT_PORT: u16 = 80;
 const PAGE: &str = include_str!("play/index.html");
 const SCRIPT: &str = include_str!("play/play.js");
 
@@ -104,27 +109,34 @@ pub struct PlayHub {
     media: broadcast::Sender<Media>,
     signals: mpsc::Sender<Signal>,
     token: Arc<String>,
+    enable: Arc<dyn Fn() + Send + Sync>,
     current: Arc<StdMutex<Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)>>>,
 }
 
 impl PlayHub {
-    pub fn new(media: broadcast::Sender<Media>, signals: mpsc::Sender<Signal>) -> Self {
+    pub fn new(media: broadcast::Sender<Media>, signals: mpsc::Sender<Signal>, enable: Arc<dyn Fn() + Send + Sync>) -> Self {
         let token = load_token();
-        Self { media, signals, token: Arc::new(token), current: Arc::new(StdMutex::new(None)) }
+        Self { media, signals, token: Arc::new(token), enable, current: Arc::new(StdMutex::new(None)) }
     }
 
     pub fn token(&self) -> &str { self.token.as_str() }
+
+    /// Ask the main loop to enable streaming (idempotent; used so simply
+    /// opening the play page starts the Xbox session automatically).
+    fn request_enable(&self) { (self.enable)(); }
 
     /// Accept a browser offer and spawn a play session bound to the local
     /// address the browser reached (so the media socket's source prefix
     /// matches the ingress prefix -> policy routing sends replies out the
     /// same WAN).
     pub async fn offer(&self, sdp: &str, local: SocketAddr) -> Result<String> {
+        self.request_enable();
         let ip = match local.ip() {
             IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
             other => other,
         };
-        let media_addr = SocketAddr::new(ip, PLAY_PORT);
+        let media_port = std::env::var("PLAY_MEDIA_PORT").ok().and_then(|v| v.parse::<u16>().ok()).unwrap_or(MEDIA_PORT);
+        let media_addr = SocketAddr::new(ip, media_port);
         let old = self.current.lock().unwrap().take();
         if let Some((tx, mut handle)) = old {
             let _ = tx.send(true);
@@ -176,15 +188,68 @@ fn tls_acceptor() -> Option<TlsAcceptor> {
     Some(TlsAcceptor::from(Arc::new(cfg)))
 }
 
-async fn serve_conn<S>(stream: S, hub: PlayHub, local: Option<SocketAddr>)
+fn host_no_port(headers: &hyper::HeaderMap) -> Option<String> {
+    let raw = headers.get(header::HOST)?.to_str().ok()?.trim().to_ascii_lowercase();
+    let host = raw.split(':').next().unwrap_or("").trim_end_matches('.').to_string();
+    if host.is_empty() { None } else { Some(host) }
+}
+
+/// The client's own ISP as seen from its global IPv6 source address:
+/// 2408::/16 = China Unicom, 2409::/16 = China Mobile.
+fn client_prefix_label(peer: Option<SocketAddr>) -> Option<&'static str> {
+    let ip = match peer?.ip() {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        other => other,
+    };
+    match ip {
+        IpAddr::V6(v6) => match v6.segments()[0] {
+            0x2408 => Some("xsx-u"),
+            0x2409 => Some("xsx-m"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Automatic line selection: when the page is opened through the generic
+/// name (or through the other ISP's name), bounce the browser to the
+/// hostname that resolves to the prefix of the client's own ISP.  That pins
+/// signaling, the ICE candidate and the media socket to one WAN uplink.
+fn prefix_redirect(headers: &hyper::HeaderMap, path_and_query: &str, peer: Option<SocketAddr>) -> Option<String> {
+    let host = host_no_port(headers)?;
+    let (label, base) = host.split_once('.')?;
+    if !matches!(label, "xsx" | "xsx-u" | "xsx-m") { return None; }
+    let want = client_prefix_label(peer)?;
+    if label == want { return None; }
+    Some(format!("https://{want}.{base}{path_and_query}"))
+}
+
+async fn serve_conn<S>(stream: S, hub: PlayHub, local: Option<SocketAddr>, peer: Option<SocketAddr>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let io = TokioIo::new(stream);
-    let service = service_fn(move |req| handle(req, hub.clone(), local));
+    let service = service_fn(move |req| handle(req, hub.clone(), local, peer));
     let mut builder = http1::Builder::new();
     builder.keep_alive(false).max_buf_size(65536);
     let _ = tokio::time::timeout(Duration::from_secs(20), builder.serve_connection(io, service)).await;
+}
+
+async fn serve_redirect(stream: tokio::net::TcpStream) {
+    let io = TokioIo::new(stream);
+    let service = service_fn(|req: Request<Incoming>| async move {
+        let host = host_no_port(req.headers()).unwrap_or_else(|| "localhost".into());
+        let pq = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/").to_string();
+        let r = Response::builder().status(StatusCode::PERMANENT_REDIRECT)
+            .header(header::LOCATION, format!("https://{host}{pq}"))
+            .header(header::CONTENT_LENGTH, "0")
+            .header(header::CONNECTION, "close")
+            .body(Full::new(Bytes::new())).expect("valid redirect");
+        Ok::<_, Infallible>(r)
+    });
+    let mut builder = http1::Builder::new();
+    builder.keep_alive(false).max_buf_size(16384);
+    let _ = tokio::time::timeout(Duration::from_secs(10), builder.serve_connection(io, service)).await;
 }
 
 pub async fn start(hub: PlayHub) -> Result<()> {
@@ -192,9 +257,24 @@ pub async fn start(hub: PlayHub) -> Result<()> {
     let listener = TcpListener::bind(&bind).await.context("play listen")?;
     let tls = tls_acceptor();
     println!("PLAY listening={bind} tls={} token_file={}", tls.is_some(), token_path().display());
+    let redirect_bind = std::env::var("PLAY_REDIRECT_BIND").unwrap_or_else(|_| format!("[::]:{REDIRECT_PORT}"));
+    match TcpListener::bind(&redirect_bind).await {
+        Ok(l) => {
+            println!("PLAY redirect listening={redirect_bind}");
+            tokio::spawn(async move {
+                loop {
+                    match l.accept().await {
+                        Ok((s, _)) => { tokio::spawn(serve_redirect(s)); }
+                        Err(_) => { tokio::time::sleep(Duration::from_secs(1)).await; }
+                    }
+                }
+            });
+        }
+        Err(e) => println!("PLAY redirect disabled bind={redirect_bind}: {e}"),
+    }
     tokio::spawn(async move {
         loop {
-            let (stream, _peer) = match listener.accept().await {
+            let (stream, peer) = match listener.accept().await {
                 Ok(v) => v,
                 Err(_) => { tokio::time::sleep(Duration::from_secs(1)).await; continue; }
             };
@@ -204,12 +284,12 @@ pub async fn start(hub: PlayHub) -> Result<()> {
                 Some(acceptor) => {
                     tokio::spawn(async move {
                         if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
-                            serve_conn(s, hub, local).await;
+                            serve_conn(s, hub, local, Some(peer)).await;
                         }
                     });
                 }
                 None => {
-                    tokio::spawn(async move { serve_conn(stream, hub, local).await; });
+                    tokio::spawn(async move { serve_conn(stream, hub, local, Some(peer)).await; });
                 }
             }
         }
@@ -217,11 +297,22 @@ pub async fn start(hub: PlayHub) -> Result<()> {
     Ok(())
 }
 
-async fn handle(req: Request<Incoming>, hub: PlayHub, local: Option<SocketAddr>) -> Result<Reply, Infallible> {
+async fn handle(req: Request<Incoming>, hub: PlayHub, local: Option<SocketAddr>, peer: Option<SocketAddr>) -> Result<Reply, Infallible> {
     let path = req.uri().path().to_owned();
     if req.method() == Method::GET {
         match path.as_str() {
-            "/" | "/index.html" => return Ok(reply(StatusCode::OK, "text/html; charset=utf-8", PAGE)),
+            "/" | "/index.html" => {
+                if let Some(loc) = prefix_redirect(req.headers(), req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/"), peer) {
+                    let mut r = reply(StatusCode::FOUND, "text/plain; charset=utf-8", "");
+                    r.headers_mut().insert(header::LOCATION, hyper::header::HeaderValue::from_str(&loc).expect("redirect location"));
+                    return Ok(r);
+                }
+                hub.request_enable();
+                let cookie = format!("xsx_play={}; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=Strict", hub.token());
+                let mut r = reply(StatusCode::OK, "text/html; charset=utf-8", PAGE);
+                r.headers_mut().insert(header::SET_COOKIE, hyper::header::HeaderValue::from_str(&cookie).expect("cookie"));
+                return Ok(r);
+            }
             "/play.js" => return Ok(reply(StatusCode::OK, "text/javascript; charset=utf-8", SCRIPT)),
             "/favicon.ico" => return Ok(reply(StatusCode::NO_CONTENT, "image/x-icon", Bytes::new())),
             _ => return Ok(reply(StatusCode::NOT_FOUND, "text/plain; charset=utf-8", "not found")),
@@ -230,8 +321,14 @@ async fn handle(req: Request<Incoming>, hub: PlayHub, local: Option<SocketAddr>)
     if req.method() != Method::POST || path != "/play/offer" {
         return Ok(reply(StatusCode::METHOD_NOT_ALLOWED, "text/plain; charset=utf-8", "method not allowed"));
     }
-    let token = req.headers().get("x-play-token").and_then(|v| v.to_str().ok()).unwrap_or("");
-    if token != hub.token() {
+    // The page is served with an HttpOnly session cookie; the explicit
+    // X-Play-Token header remains supported for scripted clients.
+    let header_ok = req.headers().get("x-play-token").and_then(|v| v.to_str().ok()) == Some(hub.token());
+    let cookie_name = format!("xsx_play={}", hub.token());
+    let cookie_ok = req.headers().get_all(header::COOKIE).iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|s| s.split(';').any(|p| p.trim() == cookie_name));
+    if !header_ok && !cookie_ok {
         return Ok(reply(StatusCode::FORBIDDEN, "text/plain; charset=utf-8", "bad token"));
     }
     let Some(local) = local else {

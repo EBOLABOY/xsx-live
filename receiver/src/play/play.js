@@ -4,7 +4,6 @@
   const video = $('video');
   const statusEl = $('status');
   const statsEl = $('stats');
-  const token = new URLSearchParams(location.search).get('token') || '';
   const BTN = { NEXUS: 2, MENU: 4, VIEW: 8, A: 16, B: 32, X: 64, Y: 128, UP: 256, DOWN: 512, LEFT: 1024, RIGHT: 2048, LB: 4096, RB: 8192, LS: 16384, RS: 32768 };
   const PAD_MAP = { 0: BTN.A, 1: BTN.B, 2: BTN.X, 3: BTN.Y, 4: BTN.LB, 5: BTN.RB, 8: BTN.VIEW, 9: BTN.MENU, 10: BTN.LS, 11: BTN.RS, 12: BTN.UP, 13: BTN.DOWN, 14: BTN.LEFT, 15: BTN.RIGHT, 16: BTN.NEXUS };
   const KEY_BTN = { KeyJ: BTN.A, KeyK: BTN.B, KeyU: BTN.X, KeyI: BTN.Y, KeyQ: BTN.LB, KeyE: BTN.RB, KeyV: BTN.VIEW, KeyM: BTN.MENU, KeyT: BTN.UP, KeyG: BTN.DOWN, KeyF: BTN.LEFT, KeyH: BTN.RIGHT };
@@ -44,7 +43,12 @@
     dc = pc.createDataChannel('input', { ordered: false, maxRetransmits: 0 });
     dc.onopen = () => { inputOpen = true; refreshStatus(); };
     dc.onclose = () => { inputOpen = false; refreshStatus(); };
-    pc.ontrack = (ev) => { video.srcObject = ev.streams[0] || new MediaStream([ev.track]); video.play().catch(() => {}); };
+    const remoteStream = new MediaStream();
+    pc.ontrack = (ev) => {
+      if (!remoteStream.getTracks().some((t) => t.id === ev.track.id)) remoteStream.addTrack(ev.track);
+      if (video.srcObject !== remoteStream) video.srcObject = remoteStream;
+      video.play().catch(() => {});
+    };
     pc.onconnectionstatechange = () => {
       connected = pc.connectionState === 'connected';
       if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected' || pc.connectionState === 'closed') {
@@ -57,7 +61,8 @@
       await waitIce(pc, 1500);
       const resp = await fetch('/play/offer', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/sdp', 'X-Play-Token': token },
+        headers: { 'Content-Type': 'application/sdp' },
+        credentials: 'same-origin',
         body: pc.localDescription.sdp,
       });
       if (!resp.ok) { setStatus('协商失败：' + (await resp.text()), 'bad'); return; }
@@ -188,6 +193,5 @@
   window.addEventListener('beforeunload', () => { destroyed = true; try { pc && pc.close(); } catch (_) {} });
 
   window.__xsx = () => ({ state: pc && pc.connectionState, ice: pc && pc.iceConnectionState, dc: dc && dc.readyState, video: [video.videoWidth, video.videoHeight], stats: statsEl.textContent });
-  if (!token) setStatus('缺少 token：请在地址后加 ?token=…', 'bad');
-  else connect();
+  connect();
 })();
