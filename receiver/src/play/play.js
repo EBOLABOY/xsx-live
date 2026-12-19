@@ -10,6 +10,18 @@
   const KEY_AXIS = { KeyA: 'lx-', KeyD: 'lx+', KeyW: 'ly-', KeyS: 'ly+', ArrowLeft: 'rx-', ArrowRight: 'rx+', ArrowUp: 'ry-', ArrowDown: 'ry+' };
   const PREVENT = new Set(['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyT', 'KeyG', 'KeyF', 'KeyH']);
 
+  // Stream quality: auto = phone/tablet 720p, desktop 1080p.
+  const Q_KEY = 'xsx_q';
+  const Q_LABEL = { auto: '自动', high: '高清 1080p', medium: '均衡 720p', low: '流畅 720p' };
+  const Q_ORDER = ['auto', 'high', 'medium', 'low'];
+  let quality = (() => {
+    try { const q = localStorage.getItem(Q_KEY); return Q_LABEL[q] ? q : 'auto'; } catch (_) { return 'auto'; }
+  })();
+  function updateQualityBtn() {
+    const b = $('quality');
+    if (b) b.textContent = '画质：' + Q_LABEL[quality];
+  }
+
   let pc = null, dc = null, inputOpen = false, connected = false, destroyed = false;
   let lastStats = null, lastBytes = 0, lastPacketsLost = 0, lastTs = 0;
   let mouseDx = 0, mouseDy = 0, locked = false, kicked = false;
@@ -88,7 +100,7 @@
       await waitIce(pc, 1500);
       const resp = await fetch('/play/offer', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/sdp', 'X-Play-Client': clientId },
+        headers: { 'Content-Type': 'application/sdp', 'X-Play-Client': clientId, 'X-Play-Quality': quality },
         credentials: 'same-origin',
         body: pc.localDescription.sdp,
       });
@@ -199,7 +211,7 @@
       refreshStatus();
       const pad = navigator.getGamepads ? Array.from(navigator.getGamepads()).find((p) => p && p.connected) : null;
       statsEl.textContent =
-        `画面 ${out.w}×${out.h} · ${out.fps} fps · ${out.kbps} kbps\n` +
+        `画面 ${out.w}×${out.h} · ${out.fps} fps · ${out.kbps} kbps · 画质 ${Q_LABEL[quality]}\n` +
         `丢包 ${out.loss} · RTT ${out.rtt === null ? '—' : out.rtt + ' ms'} · 输入 ${pad ? '手柄' : (touchOn ? '虚拟按键' : '键盘')}${locked ? '+鼠标' : ''}${inputOpen ? '' : '（通道未开）'}`;
     } catch (_) {}
   }, 1000);
@@ -302,6 +314,13 @@
     try { localStorage.setItem('xsx_touch', on ? '1' : '0'); } catch (_) {}
   }
   $('touchbtn').onclick = () => setTouch(!touchOn);
+  $('quality').onclick = () => {
+    quality = Q_ORDER[(Q_ORDER.indexOf(quality) + 1) % Q_ORDER.length];
+    try { localStorage.setItem(Q_KEY, quality); } catch (_) {}
+    updateQualityBtn();
+    connect();
+  };
+  updateQualityBtn();
   const savedTouch = (() => { try { return localStorage.getItem('xsx_touch'); } catch (_) { return null; } })();
   const coarse = (window.matchMedia && matchMedia('(pointer: coarse)').matches) ||
     ((navigator.maxTouchPoints || 0) > 0 && window.matchMedia && matchMedia('(hover: none)').matches);

@@ -15,7 +15,7 @@ use tokio::sync::{broadcast, mpsc};
 use xsx_native::play::{self, Media, PlayHub, Signal};
 use xsx_native::relay::MediaRelay;
 use xsx_native::rtc::input::{encode_gamepad, GamepadFrame};
-use xsx_native::rtc::protocol::{self, InboundMsg};
+use xsx_native::rtc::protocol::{self, InboundMsg, Quality};
 use xsx_native::{auth::XboxAuth, xhome::XHomeClient};
 
 const CHANNELS: [(&str, &str); 4] = [
@@ -89,7 +89,11 @@ async fn main() -> Result<()> {
     // signal path (browser input / keyframe requests) back into this loop.
     let (media_tx, _) = broadcast::channel::<Media>(128);
     let (signal_tx, mut signal_rx) = mpsc::channel::<Signal>(256);
-    let hub = PlayHub::new(media_tx.clone(), signal_tx, auto_enable, control_for_play);
+    // Stream quality asked by the active browser (resolved: Auto never lands
+    // here).  A change restarts the Xbox leg so the new SDP bitrate cap and
+    // dimensionschanged take effect.
+    let (quality_tx, mut quality_rx) = tokio::sync::watch::channel(Quality::Auto);
+    let hub = PlayHub::new(media_tx.clone(), signal_tx, auto_enable, control_for_play, quality_tx);
     play::start(hub.clone()).await?;
 
     loop {
@@ -108,12 +112,19 @@ async fn main() -> Result<()> {
             continue;
         }
         xsx_native::health::update("connecting", serde_json::json!({"control_revision": desired.revision}))?;
-        let outcome = run_session(shutdown.clone(), control.clone(), desired.revision, &media_tx, &hub, &mut signal_rx).await;
+        let outcome = run_session(shutdown.clone(), control.clone(), desired.revision, &media_tx, &hub, &mut signal_rx, &quality_rx).await;
         if *shutdown.borrow() {
             break;
         }
         if control.borrow().revision != desired.revision {
             continue;
+        }
+        if let Err(e) = &outcome {
+            if e.to_string() == "QUALITY_CHANGED" {
+                println!("STREAM_QUALITY_RESTART");
+                let _ = quality_rx.borrow_and_update();
+                continue;
+            }
         }
         let offline = outcome.as_ref().err().is_some_and(|e| e.to_string() == "CONSOLE_OFFLINE");
         let delay = if offline { 60 } else { 10 };
@@ -124,7 +135,8 @@ async fn main() -> Result<()> {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(delay)) => {},
             _ = shutdown.changed() => {},
-            _ = control.changed() => {}
+            _ = control.changed() => {},
+            _ = quality_rx.changed() => { let _ = quality_rx.borrow_and_update(); }
         }
     }
     xsx_native::health::update("stopped", serde_json::json!({}))?;
@@ -156,7 +168,13 @@ async fn run_session(
     media_tx: &broadcast::Sender<Media>,
     _hub: &PlayHub,
     signal_rx: &mut mpsc::Receiver<Signal>,
+    quality_rx: &tokio::sync::watch::Receiver<Quality>,
 ) -> Result<()> {
+    // Auto (nobody has picked a quality yet) → desktop default: 1080p / 15 Mbps.
+    // Mark the current value as seen so `changed()` below only fires on a
+    // later switch.
+    let mut q_rx = quality_rx.clone();
+    let quality = q_rx.borrow_and_update().resolve(false);
     let setup = async {
         let auth = XboxAuth::new();
         if !auth.load_cached_tokens().await.context("Authorization unavailable")? {
@@ -198,9 +216,10 @@ async fn run_session(
         }
     });
     let result = tokio::select! {
-        value = receive(&client, &cfg.session_path, revision, media_tx, signal_rx) => value,
+        value = receive(&client, &cfg.session_path, revision, media_tx, signal_rx, quality) => value,
         _ = shutdown.changed() => { println!("STOP_REQUESTED"); Ok(()) },
-        _ = session_control_changed(&mut control, revision) => { println!("CONTROL_SESSION_END"); Ok(()) }
+        _ = session_control_changed(&mut control, revision) => { println!("CONTROL_SESSION_END"); Ok(()) },
+        _ = q_rx.changed() => { println!("QUALITY_CHANGED"); bail!("QUALITY_CHANGED") }
     };
     keep_task.abort();
     let _ = keep_task.await;
@@ -217,6 +236,7 @@ async fn receive(
     revision: u64,
     media_tx: &broadcast::Sender<Media>,
     signal_rx: &mut mpsc::Receiver<Signal>,
+    quality: Quality,
 ) -> Result<()> {
     let xbox_ip: IpAddr = std::env::var("XBOX_IP").unwrap_or_else(|_| "192.168.1.180".into()).parse()?;
     let probe = StdUdpSocket::bind("0.0.0.0:0")?;
@@ -243,6 +263,12 @@ async fn receive(
         let (offer, p) = change.apply().ok_or_else(|| anyhow!("No SDP offer"))?;
         (mid, offer.to_sdp_string(), p)
     };
+    // Ask the console's encoder for the requested size / bitrate cap.  The
+    // cap is carried in the SDP offer (b=AS / b=TIAS in the video section);
+    // the frame size travels in the dimensionschanged config message below.
+    let offer = protocol::cap_video_bitrate(&offer, Some(quality.max_bitrate_kbps()));
+    let (stream_w, stream_h) = quality.dimensions();
+    println!("STREAM_QUALITY quality={} dims={}x{} cap_kbps={}", quality.label(), stream_w, stream_h, quality.max_bitrate_kbps());
     let answer = client.exchange_sdp_offer(path, &offer).await.context("SDP exchange")?;
     println!("SDP dtls={} sdes={}", answer.contains("a=fingerprint:"), answer.contains("a=crypto:"));
     let filtered = answer.lines().filter(|l| !l.starts_with("a=candidate:")).collect::<Vec<_>>().join("\r\n") + "\r\n";
@@ -259,7 +285,12 @@ async fn receive(
     };
     let mut last_video = Instant::now();
     let mut input_seq = 0u32;
-    let mut last_keyframe = Instant::now();
+    // Shared cooldown for every keyframe request (periodic 2 s refresh, browser
+    // PLI/KeyframeRequest, broadcast lag).  A decoder in trouble sends PLIs in
+    // bursts; forwarding each one turns every burst into a keyframe flood that
+    // makes the congestion worse, so at most one request per 700 ms.
+    let mut last_kf_req = Instant::now() - Duration::from_secs(60);
+    let mut last_dc_msg = String::new();
     let mut gamepad = GamepadFrame::neutral();
     let mut input_seen: Option<Instant> = None;
     // Idle cadence (matches the reference client): while a browser is driving
@@ -304,16 +335,32 @@ async fn receive(
                             write_dc(&mut rtc, Some(id), &protocol::Handshake::new());
                         }
                     }
-                    Event::ChannelData(data) => match protocol::parse_message(&data.data) {
+                    Event::ChannelData(data) => {
+                        let parsed = protocol::parse_message(&data.data);
+                        if let InboundMsg::Unknown = &parsed {
+                            if Some(data.id) == message {
+                                if let Ok(text) = std::str::from_utf8(&data.data) {
+                                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+                                        let ty = v.get("type").or_else(|| v.get("Type")).and_then(|x| x.as_str()).unwrap_or("");
+                                        let target = v.get("target").and_then(|x| x.as_str()).unwrap_or("");
+                                        let key = format!("{ty} {target}");
+                                        if key != last_dc_msg {
+                                            last_dc_msg = key;
+                                            let preview: String = text.chars().take(160).collect();
+                                            println!("DC_MSG {}", preview.replace('\n', " "));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        match parsed {
                         InboundMsg::HandshakeAck if !handshake => {
                             handshake = true;
                             println!("XBOX_HANDSHAKE_ACK");
                             write_dc(&mut rtc, control, &protocol::control_authorization());
                             // Keep the virtual gamepad added for the whole session.
                             // The reference client sends gamepadChanged(added=true)
-                            // once here and never removes it; an immediate
-                            // added/removed/added cycle confuses the console's
-                            // game-input side (shell keeps working, games do not).
+                            // once here and never removes it.
                             write_dc(&mut rtc, control, &protocol::gamepad_changed());
                             let bytes = xsx_native::rtc::input::encode_client_metadata(input_seq, started.elapsed().as_secs_f64() * 1000.0);
                             input_seq = input_seq.wrapping_add(1);
@@ -323,10 +370,11 @@ async fn receive(
                                 }
                             }
                             println!("CLIENT_METADATA_SENT_AFTER_AUTH");
-                            for m in protocol::config_messages(uuid) {
+                            for m in protocol::config_messages_for(uuid, stream_w, stream_h) {
                                 write_dc(&mut rtc, message, &m);
                             }
                             write_dc(&mut rtc, control, &protocol::keyframe_request());
+                            last_kf_req = Instant::now();
                         }
                         InboundMsg::ServerDisconnect(protocol::DisconnectReason::WarningForBeingIdle { seconds_until_kick }) => {
                             println!("XBOX_IDLE_WARNING seconds={seconds_until_kick}");
@@ -345,7 +393,8 @@ async fn receive(
                         }
                         InboundMsg::ServerDisconnect(reason) => bail!("Server disconnected: {:?}", reason),
                         _ => {}
-                    },
+                        }
+                    }
                     Event::MediaData(data) => {
                         if data.mid == video_mid {
                             if vf == 0 {
@@ -442,9 +491,9 @@ async fn receive(
                     }
                 }
                 if handshake {
-                    if last_keyframe.elapsed() > Duration::from_secs(2) {
+                    if last_kf_req.elapsed() > Duration::from_secs(2) {
                         write_dc(&mut rtc, control, &protocol::keyframe_request());
-                        last_keyframe = Instant::now();
+                        last_kf_req = Instant::now();
                     }
                 }
             }
@@ -488,9 +537,9 @@ async fn receive(
                         input_seen = Some(Instant::now());
                     }
                     Some(Signal::Keyframe) => {
-                        if handshake {
+                        if handshake && last_kf_req.elapsed() > Duration::from_millis(700) {
                             write_dc(&mut rtc, control, &protocol::keyframe_request());
-                            last_keyframe = Instant::now();
+                            last_kf_req = Instant::now();
                         }
                     }
                     None => { tokio::time::sleep(Duration::from_secs(1)).await; }

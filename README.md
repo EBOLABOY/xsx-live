@@ -176,6 +176,12 @@ docker compose logs -f receiver
 * **输入**：支持浏览器 Gamepad API（需 HTTPS 安全上下文）、键盘映射（WASD 左摇杆、方向键右摇杆、J/K/U/I = A/B/X/Y、Q/E = LB/RB、Z/C = LT/RT、T/G/F/H 十字键、V/M = View/Menu）、鼠标视角（指针锁定，左键 RT、右键 LT）。
   * 虚拟手柄在握手完成后只发送一次 `gamepadChanged(wasAdded=true)` 并**全程保持已添加**，不再发送 `wasAdded=false`（参考实现 `kite` / `xbox-xcloud-player` 亦如此）；旧实现在握手后立即 added→removed→added，并在浏览器输入空闲 1.5 秒时再次移除手柄，会导致 Xbox 桌面/向导仍可操作但游戏内收不到手柄输入。
   * 无浏览器操作时仍以约 1Hz 发送中性 38 字节手柄包（每 62 个 16ms tick 一次），保持虚拟手柄对前台游戏存活；收到 Xbox `WarningForBeingIdle` 时发送 `idle_pulse`（左摇杆 4096）后回中，不再当作断线处理。
+  * 注意：如果游戏是在虚拟手柄建立之前就已启动（或从 Quick Resume 恢复），游戏进程可能没有枚举到该虚拟手柄，表现为 Xbox 桌面可操作但游戏内无反应——把游戏**彻底退出后重新启动**即可绑定。
+* **画质（码率/分辨率）**：页面“画质”按钮循环切换 `自动 → 高清 1080p → 均衡 720p → 流畅 720p`，记在 `localStorage`，随 `/play/offer` 的 `X-Play-Quality` 头发给服务端。
+  * 自动：手机/平板（按 User-Agent 识别）用 720p / 8 Mbps，电脑用 1080p / 15 Mbps；
+  * 服务端按所选画质向 Xbox 的 SDP offer 视频段写入 `b=AS` / `b=TIAS` 码率上限，并在 `/streaming/characteristics/dimensionschanged` 里带 `preferredWidth/Height` 与 `supportsCustomResolution:true` 请求对应编码分辨率（参考实现 `kite`）；
+  * 画质变化会重启 Xbox 串流会话（约 10~20 秒）使新的码率上限与分辨率生效，浏览器端 WebRTC 会话保持连接，视频时间戳按 `Timeline` 映射为单调连续；
+  * 浏览器端关键帧请求（PLI/KeyframeRequest）与 2 秒周期刷新共享 700ms 冷却，避免解码困难时 PLI 风暴引发关键帧洪泛；日志输出 `STREAM_QUALITY`、`PLAY offer … quality=… h264_offer=…`、`PLAY offer accepted … answer_fmtp=…` 便于排查手机端兼容性。
 * **虚拟按键（手机/平板）**：页面左下角按钮可随时切换“虚拟按键：开/关”，触屏设备（粗指针）首次打开自动开启，选择记在 `localStorage`。开启后显示屏幕手柄：左/右摇杆（拖动、自动回中）、ABXY、十字键、LT/RT、LB/RB、View/Menu，支持多点触控（可同时推摇杆并按 ABXY），无需额外 App，浏览器直接打开页面即可玩。
 * **防误顶（单会话）**：同一时间只允许一个浏览器串流。管理页（8099）的“防误顶”开关对应 `control.json` 的 `busy_guard`（默认开启）：开启时，有人正在游玩期间新的 `/play/offer` 会返回 409 并提示“正在使用中：有人正在游玩，请稍后再试”；关闭后新连接会顶掉当前玩家。页面关闭/刷新时前端会调用 `/play/bye` 立即释放会话，服务端另有 15 秒无流量自动回收，避免残留会话挡住重连。
 * **码流直通**：视频直接以 Annex-B H.264 帧交给 str0m 打包，音频为原始 Opus 包；浏览器需支持 H.264 与 Opus（Chrome/Edge/Safari 均可）。

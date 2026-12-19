@@ -172,6 +172,111 @@ pub fn gamepad_changed() -> GamepadChanged {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Stream quality — what we ask the console's encoder for
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Requested stream quality.  `Auto` resolves from the client device
+/// (phones/tablets → 720p, desktops → 1080p).
+///
+/// The console honours two levers (see kite's `rtc/options.rs`):
+///   - frame size: the `/streaming/characteristics/dimensionschanged` config
+///     message (`preferredWidth/Height` + `supportsCustomResolution:true`),
+///   - bitrate cap: `b=AS` / `b=TIAS` in the SDP offer's video section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Quality {
+    #[default]
+    Auto,
+    High,
+    Medium,
+    Low,
+}
+
+impl Quality {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "high" | "hd" | "1080" => Some(Self::High),
+            "medium" | "mid" | "720" => Some(Self::Medium),
+            "low" | "smooth" => Some(Self::Low),
+            _ => None,
+        }
+    }
+
+    /// Resolve `Auto` for a device class.
+    pub fn resolve(self, mobile: bool) -> Self {
+        match self {
+            Self::Auto => {
+                if mobile {
+                    Self::Medium
+                } else {
+                    Self::High
+                }
+            }
+            other => other,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+
+    /// Frame size asked of the console, as (width, height).
+    pub fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Low | Self::Medium => (1280, 720),
+            Self::Auto | Self::High => (1920, 1080),
+        }
+    }
+
+    /// Video bitrate cap in kbps (SDP `b=AS` / `b=TIAS`).
+    pub fn max_bitrate_kbps(self) -> u32 {
+        match self {
+            Self::Low => 4_000,
+            Self::Medium => 8_000,
+            Self::Auto | Self::High => 15_000,
+        }
+    }
+}
+
+/// Content of the `/streaming/characteristics/dimensionschanged` config message.
+/// `supportsCustomResolution:true` is what lets the console encode below its
+/// native output resolution (the reference web client sends it too).
+pub fn dimensions_content(width: u32, height: u32) -> String {
+    format!(
+        r#"{{"horizontal":{width},"vertical":{height},"preferredWidth":{width},"preferredHeight":{height},"safeAreaLeft":0,"safeAreaTop":0,"safeAreaRight":{width},"safeAreaBottom":{height},"supportsCustomResolution":true}}"#
+    )
+}
+
+/// Cap the video bitrate in an SDP offer: `b=AS` and `b=TIAS` lines right after
+/// the video section's `c=` line (RFC 4566). Any cap already there is replaced.
+/// A video section without a `c=` line is left uncapped.
+pub fn cap_video_bitrate(sdp: &str, max_kbps: Option<u32>) -> String {
+    let eol = if sdp.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out: Vec<String> = Vec::new();
+    let mut in_video = false;
+    for line in sdp.split('\n').map(|l| l.trim_end_matches('\r')) {
+        if line.starts_with("m=") {
+            in_video = line.starts_with("m=video");
+        } else if in_video && (line.starts_with("b=AS:") || line.starts_with("b=TIAS:")) {
+            continue;
+        }
+        out.push(line.to_owned());
+        if in_video && line.starts_with("c=") {
+            if let Some(kbps) = max_kbps {
+                out.push(format!("b=AS:{kbps}"));
+                out.push(format!("b=TIAS:{}", u64::from(kbps) * 1000));
+            }
+        }
+    }
+    out.join(eol)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Config messages — the 6 /streaming/* messages sent after HandshakeAck
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -210,21 +315,39 @@ pub const CONFIG_ENTRIES: [ConfigEntry; 6] = [
     },
     ConfigEntry {
         target: "/streaming/characteristics/dimensionschanged",
-        content: r#"{"horizontal":1920,"vertical":1080,"preferredWidth":1920,"preferredHeight":1080,"safeAreaLeft":0,"safeAreaTop":0,"safeAreaRight":1920,"safeAreaBottom":1080}"#,
+        content: r#"{"horizontal":1920,"vertical":1080,"preferredWidth":1920,"preferredHeight":1080,"safeAreaLeft":0,"safeAreaTop":0,"safeAreaRight":1920,"safeAreaBottom":1080,"supportsCustomResolution":true}"#,
     },
 ];
 
-/// Build the 6 /streaming/* config DcMessages with the given id generator.
+/// Build the 6 /streaming/* config DcMessages with the given id generator,
+/// asking the console for a `width` × `height` stream.
 ///
 /// The `make_id` closure is called once per message to produce a UUID v4.
 /// In production, pass `|| uuid_v4()`.  In tests, pass a deterministic string.
 ///
 /// dataChannels.ts:255-269 (sendConfigMessages)
-pub fn config_messages(mut make_id: impl FnMut() -> String) -> Vec<DcMessage> {
+pub fn config_messages_for(
+    mut make_id: impl FnMut() -> String,
+    width: u32,
+    height: u32,
+) -> Vec<DcMessage> {
     CONFIG_ENTRIES
         .iter()
-        .map(|e| DcMessage::new(e.target, e.content, make_id()))
+        .enumerate()
+        .map(|(i, e)| {
+            let content = if i == CONFIG_ENTRIES.len() - 1 {
+                dimensions_content(width, height)
+            } else {
+                e.content.to_owned()
+            };
+            DcMessage::new(e.target, content, make_id())
+        })
         .collect()
+}
+
+/// Build the 6 /streaming/* config DcMessages for the default 1920×1080 stream.
+pub fn config_messages(make_id: impl FnMut() -> String) -> Vec<DcMessage> {
+    config_messages_for(make_id, 1920, 1080)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -495,6 +618,49 @@ mod tests {
         assert_eq!(parsed["safeAreaTop"], 0);
         assert_eq!(parsed["safeAreaRight"], 1920);
         assert_eq!(parsed["safeAreaBottom"], 1080);
+        assert_eq!(parsed["supportsCustomResolution"], true);
+    }
+
+    #[test]
+    fn config_messages_for_720p_sets_dimensions_and_flag() {
+        let msgs = config_messages_for(|| "id".to_owned(), 1280, 720);
+        let parsed: serde_json::Value = serde_json::from_str(&msgs[5].content).unwrap();
+        assert_eq!(parsed["horizontal"], 1280);
+        assert_eq!(parsed["vertical"], 720);
+        assert_eq!(parsed["preferredWidth"], 1280);
+        assert_eq!(parsed["preferredHeight"], 720);
+        assert_eq!(parsed["safeAreaRight"], 1280);
+        assert_eq!(parsed["safeAreaBottom"], 720);
+        assert_eq!(parsed["supportsCustomResolution"], true);
+        assert_eq!(msgs[0].content, CONFIG_ENTRIES[0].content);
+    }
+
+    #[test]
+    fn quality_resolution_and_caps() {
+        assert_eq!(Quality::Auto.resolve(false), Quality::High);
+        assert_eq!(Quality::Auto.resolve(true), Quality::Medium);
+        assert_eq!(Quality::High.dimensions(), (1920, 1080));
+        assert_eq!(Quality::Medium.dimensions(), (1280, 720));
+        assert_eq!(Quality::Low.dimensions(), (1280, 720));
+        assert_eq!(Quality::High.max_bitrate_kbps(), 15_000);
+        assert_eq!(Quality::Medium.max_bitrate_kbps(), 8_000);
+        assert_eq!(Quality::Low.max_bitrate_kbps(), 4_000);
+        assert_eq!(Quality::parse("720"), Some(Quality::Medium));
+        assert_eq!(Quality::parse("nope"), None);
+    }
+
+    #[test]
+    fn bitrate_cap_goes_after_video_c_line() {
+        let sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=rtpmap:111 opus/48000/2\r\n\
+                   m=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=rtpmap:96 H264/90000\r\n";
+        let out = cap_video_bitrate(sdp, Some(8000));
+        assert!(out.contains("m=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\nb=AS:8000\r\nb=TIAS:8000000\r\na=rtpmap:96"));
+        let audio = &out[out.find("m=audio").unwrap()..out.find("m=video").unwrap()];
+        assert!(!audio.contains("b="));
+        let twice = cap_video_bitrate(&cap_video_bitrate(sdp, Some(8000)), Some(4000));
+        assert!(twice.contains("b=AS:4000"));
+        assert!(!twice.contains("b=AS:8000"));
+        assert_eq!(twice.matches("b=AS:").count(), 1);
     }
 
     // ── Inbound: parse_message ────────────────────────────────────────────────

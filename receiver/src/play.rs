@@ -25,6 +25,7 @@ use std::{fs::File, io::BufReader};
 use tokio_rustls::TlsAcceptor;
 use crate::control::ControlState;
 use crate::rtc::input::GamepadFrame;
+use crate::rtc::protocol::Quality;
 
 pub const PLAY_PORT: u16 = 443;
 /// WebRTC media stays on 8443: Chromium ignores remote ICE candidates on
@@ -135,6 +136,7 @@ pub struct PlayHub {
     token: Arc<String>,
     enable: Arc<dyn Fn() + Send + Sync>,
     control: watch::Receiver<ControlState>,
+    quality: watch::Sender<Quality>,
     offer_lock: Arc<tokio::sync::Mutex<()>>,
     current: Arc<StdMutex<Option<ActiveSession>>>,
 }
@@ -145,6 +147,7 @@ impl PlayHub {
         signals: mpsc::Sender<Signal>,
         enable: Arc<dyn Fn() + Send + Sync>,
         control: watch::Receiver<ControlState>,
+        quality: watch::Sender<Quality>,
     ) -> Self {
         let token = load_token();
         Self {
@@ -153,6 +156,7 @@ impl PlayHub {
             token: Arc::new(token),
             enable,
             control,
+            quality,
             offer_lock: Arc::new(tokio::sync::Mutex::new(())),
             current: Arc::new(StdMutex::new(None)),
         }
@@ -181,9 +185,53 @@ impl PlayHub {
     /// address the browser reached (so the media socket's source prefix
     /// matches the ingress prefix -> policy routing sends replies out the
     /// same WAN).
-    pub async fn offer(&self, sdp: &str, local: SocketAddr, client: &str) -> Result<String, OfferError> {
+    pub async fn offer(
+        &self,
+        sdp: &str,
+        local: SocketAddr,
+        client: &str,
+        quality: Option<&str>,
+        mobile: bool,
+        user_agent: &str,
+        peer: Option<SocketAddr>,
+    ) -> Result<String, OfferError> {
         let _serial = self.offer_lock.lock().await;
         self.request_enable();
+        // Resolve the stream quality for this client.  A change is published
+        // to the main loop, which restarts the Xbox leg so the SDP bitrate cap
+        // and dimensionschanged take effect.
+        let resolved = quality
+            .and_then(Quality::parse)
+            .unwrap_or(Quality::Auto)
+            .resolve(mobile);
+        let (dw, dh) = resolved.dimensions();
+        let profiles = h264_profiles_in_sdp(sdp);
+        let ua_short: String = user_agent.chars().take(120).collect();
+        println!(
+            "PLAY offer client={} peer={:?} mobile={} quality={} dims={}x{} cap_kbps={} h264_offer={:?} ua=\"{}\"",
+            &client[..client.len().min(8)],
+            peer.map(|p| p.ip().to_string()),
+            mobile,
+            resolved.label(),
+            dw,
+            dh,
+            resolved.max_bitrate_kbps(),
+            profiles,
+            ua_short.replace('"', "'")
+        );
+        let changed = self.quality.send_if_modified(|cur| {
+            // Auto resolves to the desktop default, so the first desktop
+            // client does not trigger a pointless Xbox-leg restart.
+            if cur.resolve(false) != resolved {
+                *cur = resolved;
+                true
+            } else {
+                false
+            }
+        });
+        if changed {
+            println!("PLAY quality_changed quality={}", resolved.label());
+        }
         let ip = match local.ip() {
             IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
             other => other,
@@ -268,6 +316,33 @@ fn host_no_port(headers: &hyper::HeaderMap) -> Option<String> {
     let raw = headers.get(header::HOST)?.to_str().ok()?.trim().to_ascii_lowercase();
     let host = raw.split(':').next().unwrap_or("").trim_end_matches('.').to_string();
     if host.is_empty() { None } else { Some(host) }
+}
+
+/// Phones / tablets: default them to the 720p quality preset (Auto → Medium).
+fn is_mobile_ua(ua: &str) -> bool {
+    let ua = ua.to_ascii_lowercase();
+    ["mobi", "iphone", "ipad", "ipod", "android", "harmonyos", "windows phone"]
+        .iter()
+        .any(|k| ua.contains(k))
+}
+
+/// The H.264 `profile-level-id` values offered in an SDP offer (for logs).
+fn h264_profiles_in_sdp(sdp: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in sdp.lines() {
+        if let Some(rest) = line.strip_prefix("a=fmtp:") {
+            if let Some(pos) = rest.find("profile-level-id=") {
+                let val: String = rest[pos + "profile-level-id=".len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_hexdigit())
+                    .collect();
+                if !val.is_empty() && !out.contains(&val) {
+                    out.push(val);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The client's own ISP as seen from its global IPv6 source address:
@@ -412,6 +487,8 @@ async fn handle(req: Request<Incoming>, hub: PlayHub, local: Option<SocketAddr>,
         return Ok(reply(StatusCode::INTERNAL_SERVER_ERROR, "text/plain; charset=utf-8", "no local address"));
     };
     let client = req.headers().get("x-play-client").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+    let quality = req.headers().get("x-play-quality").and_then(|v| v.to_str().ok()).map(|s| s.to_owned());
+    let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
     let body = match Limited::new(req.into_body(), 65536).collect().await {
         Ok(v) => v.to_bytes(),
         Err(_) => return Ok(reply(StatusCode::PAYLOAD_TOO_LARGE, "text/plain; charset=utf-8", "offer too large")),
@@ -420,7 +497,7 @@ async fn handle(req: Request<Incoming>, hub: PlayHub, local: Option<SocketAddr>,
         Ok(v) => v,
         Err(_) => return Ok(reply(StatusCode::BAD_REQUEST, "text/plain; charset=utf-8", "offer not utf-8")),
     };
-    match hub.offer(sdp, local, &client).await {
+    match hub.offer(sdp, local, &client, quality.as_deref(), is_mobile_ua(&ua), &ua, peer).await {
         Ok(answer) => Ok(reply(StatusCode::OK, "application/sdp", answer)),
         Err(OfferError::Busy) => {
             println!("PLAY offer rejected: busy");
@@ -478,15 +555,21 @@ async fn session(
             bail!("{msg}");
         }
     };
-    let _ = answer_tx.send(Ok(answer.to_sdp_string()));
-    println!("PLAY offer accepted media={local} offer_bytes={}", offer_sdp.len());
+    let answer_sdp = answer.to_sdp_string();
+    let h264_fmtp: Vec<String> = answer_sdp
+        .lines()
+        .filter(|l| l.starts_with("a=fmtp:") && l.contains("profile-level-id"))
+        .map(|l| l.to_owned())
+        .collect();
+    let _ = answer_tx.send(Ok(answer_sdp));
+    println!("PLAY offer accepted media={local} offer_bytes={} answer_fmtp={:?}", offer_sdp.len(), h264_fmtp);
 
     let mut video_mid: Option<Mid> = None;
     let mut audio_mid: Option<Mid> = None;
     let mut connected = false;
     let mut await_key = true;
-    let mut v_base: Option<MediaTime> = None;
-    let mut a_base: Option<MediaTime> = None;
+    let mut v_tl = Timeline::default();
+    let mut a_tl = Timeline::default();
     let mut last_warn = Instant::now() - Duration::from_secs(60);
     let started = Instant::now();
     let mut last_rx = Instant::now();
@@ -535,7 +618,7 @@ async fn session(
         if !connected && started.elapsed() > Duration::from_secs(20) { bail!("ICE timeout"); }
         match media_rx.try_recv() {
             Ok(m) => {
-                deliver(&mut rtc, &video_mid, &audio_mid, &mut await_key, &mut v_base, &mut a_base, &mut last_warn, m);
+                deliver(&mut rtc, &video_mid, &audio_mid, &mut await_key, &mut v_tl, &mut a_tl, &mut last_warn, m);
                 continue;
             }
             Err(broadcast::error::TryRecvError::Lagged(_)) => {
@@ -565,7 +648,7 @@ async fn session(
             }
             m = media_rx.recv() => {
                 match m {
-                    Ok(m) => deliver(&mut rtc, &video_mid, &audio_mid, &mut await_key, &mut v_base, &mut a_base, &mut last_warn, m),
+                    Ok(m) => deliver(&mut rtc, &video_mid, &audio_mid, &mut await_key, &mut v_tl, &mut a_tl, &mut last_warn, m),
                     Err(broadcast::error::RecvError::Lagged(_)) => { await_key = true; let _ = signals.try_send(Signal::Keyframe); }
                     Err(broadcast::error::RecvError::Closed) => {}
                 }
@@ -593,14 +676,56 @@ async fn session(
     Ok(())
 }
 
+/// Monotonic outgoing media timeline.  The Xbox leg can be restarted while a
+/// browser stays connected (quality switch, session reconnect); the new source
+/// session starts with unrelated RTP timestamps, so map each source onto one
+/// continuous timeline and report when the source restarted.
+struct Timeline {
+    base: Option<MediaTime>,
+    last: MediaTime,
+}
+
+impl Default for Timeline {
+    fn default() -> Self {
+        Self { base: None, last: MediaTime::ZERO }
+    }
+}
+
+impl Timeline {
+    /// Returns (mapped_time, source_restarted).
+    fn map(&mut self, time: MediaTime) -> (MediaTime, bool) {
+        match self.base {
+            None => {
+                self.base = Some(time);
+                self.last = MediaTime::ZERO;
+                (MediaTime::ZERO, true)
+            }
+            Some(base) => {
+                let t = time.saturating_sub(base);
+                let jumped = time < base
+                    || t + MediaTime::from_secs(1) < self.last
+                    || t > self.last + MediaTime::from_secs(5);
+                if jumped {
+                    self.base = Some(time);
+                    self.last = self.last + MediaTime::from_secs(1);
+                    (self.last, true)
+                } else {
+                    self.last = t;
+                    (t, false)
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn deliver(
     rtc: &mut Rtc,
     video_mid: &Option<Mid>,
     audio_mid: &Option<Mid>,
     await_key: &mut bool,
-    v_base: &mut Option<MediaTime>,
-    a_base: &mut Option<MediaTime>,
+    v_tl: &mut Timeline,
+    a_tl: &mut Timeline,
     last_warn: &mut Instant,
     media: Media,
 ) {
@@ -608,12 +733,12 @@ fn deliver(
     match media {
         Media::Video { data, time, params, keyframe } => {
             let Some(mid) = *video_mid else { return; };
+            let (t, restarted) = v_tl.map(time);
+            if restarted { *await_key = true; }
             if *await_key {
                 if !keyframe { return; }
                 *await_key = false;
             }
-            let base = *v_base.get_or_insert(time);
-            let t = time.saturating_sub(base);
             let Some(w) = rtc.writer(mid) else { return; };
             let pt = w.match_params(params)
                 .or_else(|| w.payload_params().find(|p| matches!(p.spec().codec, Codec::H264)).map(|p| p.pt()));
@@ -633,8 +758,7 @@ fn deliver(
         }
         Media::Audio { data, time, params } => {
             let Some(mid) = *audio_mid else { return; };
-            let base = *a_base.get_or_insert(time);
-            let t = time.saturating_sub(base);
+            let (t, _) = a_tl.map(time);
             let Some(w) = rtc.writer(mid) else { return; };
             let pt = w.match_params(params)
                 .or_else(|| w.payload_params().find(|p| matches!(p.spec().codec, Codec::Opus)).map(|p| p.pt()));
