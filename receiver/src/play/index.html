@@ -2,20 +2,59 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>XSX 远程游玩</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #000; color: #e8e8e8; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden; }
+  html, body { margin: 0; height: 100%; background: #000; color: #e8e8e8; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden; overscroll-behavior: none; }
   #stage { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
   video { width: 100%; height: 100%; object-fit: contain; background: #000; outline: none; }
-  #hud { position: fixed; left: 12px; top: 12px; max-width: min(560px, 92vw); padding: 10px 12px; border-radius: 10px; background: rgba(16,16,18,.72); backdrop-filter: blur(6px); border: 1px solid rgba(255,255,255,.12); }
+  #hud { position: fixed; left: 12px; top: 12px; max-width: min(560px, 92vw); padding: 10px 12px; border-radius: 10px; background: rgba(16,16,18,.72); backdrop-filter: blur(6px); border: 1px solid rgba(255,255,255,.12); z-index: 5; }
   #status { font-weight: 600; }
   #stats { margin-top: 4px; color: #a8b0b8; font-variant-numeric: tabular-nums; white-space: pre-line; }
-  #help { position: fixed; right: 12px; bottom: 12px; max-width: min(360px, 92vw); padding: 8px 10px; border-radius: 10px; background: rgba(16,16,18,.66); border: 1px solid rgba(255,255,255,.1); color: #9aa3ad; font-size: 12px; display: none; white-space: pre-line; }
-  #bar { position: fixed; left: 12px; bottom: 12px; display: flex; gap: 8px; flex-wrap: wrap; }
+  #help { position: fixed; right: 12px; bottom: 12px; max-width: min(360px, 92vw); padding: 8px 10px; border-radius: 10px; background: rgba(16,16,18,.78); border: 1px solid rgba(255,255,255,.1); color: #9aa3ad; font-size: 12px; display: none; white-space: pre-line; z-index: 7; }
+  #bar { position: fixed; left: 12px; bottom: 12px; display: flex; gap: 8px; flex-wrap: wrap; z-index: 7; }
   button { background: #1f2328; color: #e8e8e8; border: 1px solid rgba(255,255,255,.16); border-radius: 8px; padding: 8px 12px; font: inherit; cursor: pointer; }
   button:hover { background: #2a3038; }
+  #touchbtn.on { border-color: rgba(110,231,168,.8); color: #6ee7a8; }
   .ok { color: #6ee7a8; } .warn { color: #f6c177; } .bad { color: #ff7b72; }
+
+  /* On-screen gamepad for phones / tablets */
+  #touch { position: fixed; inset: 0; z-index: 6; display: none; pointer-events: none; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  #touch button, #touch .stick { pointer-events: auto; touch-action: none; }
+  #touch button { -webkit-tap-highlight-color: transparent; }
+  .stick { position: absolute; width: 124px; height: 124px; border-radius: 50%; background: rgba(18,20,24,.38); border: 2px solid rgba(255,255,255,.22); }
+  .stick .knob { position: absolute; left: 50%; top: 50%; width: 46%; height: 46%; border-radius: 50%; background: rgba(255,255,255,.30); border: 1px solid rgba(255,255,255,.45); transform: translate(-50%,-50%); will-change: transform; }
+  .stick.active { border-color: rgba(110,231,168,.75); }
+  .stick.active .knob { background: rgba(110,231,168,.5); }
+  #stickL { left: max(16px, env(safe-area-inset-left)); bottom: max(18px, env(safe-area-inset-bottom)); }
+  #stickR { right: 188px; bottom: 24px; width: 112px; height: 112px; }
+  #dpad { position: absolute; left: 152px; bottom: 28px; width: 104px; height: 104px; }
+  #dpad button { position: absolute; width: 34px; height: 34px; padding: 0; border-radius: 8px; font-size: 12px; line-height: 1; background: rgba(24,27,32,.72); border: 1px solid rgba(255,255,255,.22); color: #e8e8e8; display: flex; align-items: center; justify-content: center; }
+  #dpad button:nth-child(1) { left: 35px; top: 0; }
+  #dpad button:nth-child(2) { left: 35px; bottom: 0; }
+  #dpad button:nth-child(3) { left: 0; top: 35px; }
+  #dpad button:nth-child(4) { right: 0; top: 35px; }
+  #abxy { position: absolute; right: max(16px, env(safe-area-inset-right)); bottom: max(16px, env(safe-area-inset-bottom)); width: 150px; height: 150px; }
+  #abxy button { position: absolute; width: 50px; height: 50px; padding: 0; border-radius: 50%; font-weight: 700; font-size: 16px; display: flex; align-items: center; justify-content: center; background: rgba(24,27,32,.72); border: 1px solid rgba(255,255,255,.24); color: #fff; }
+  #abxy button:nth-child(1) { left: 50px; top: 0; }
+  #abxy button:nth-child(2) { right: 0; top: 50px; }
+  #abxy button:nth-child(3) { left: 50px; bottom: 0; }
+  #abxy button:nth-child(4) { left: 0; top: 50px; }
+  #abxy button.a { color: #6ee7a8; } #abxy button.b { color: #ff7b72; } #abxy button.x { color: #79c0ff; } #abxy button.y { color: #f6c177; }
+  #triggers { position: absolute; right: max(12px, env(safe-area-inset-right)); top: max(10px, env(safe-area-inset-top)); display: grid; grid-template-columns: repeat(2, 62px); gap: 6px; }
+  #triggers button { height: 34px; padding: 0; border-radius: 9px; font-size: 11px; background: rgba(24,27,32,.72); border: 1px solid rgba(255,255,255,.22); color: #e8e8e8; }
+  #touch button.down { background: rgba(110,231,168,.35); border-color: rgba(110,231,168,.85); }
+
+  body.touch-on #hud { left: 8px; top: 8px; max-width: calc(100vw - 150px); padding: 6px 8px; font-size: 11px; }
+  body.touch-on #stats { display: none; }
+  body.touch-on #bar { left: 8px; top: 42px; bottom: auto; gap: 6px; max-width: calc(100vw - 150px); }
+  body.touch-on #bar button { padding: 5px 8px; font-size: 12px; }
+  body.touch-on #help { right: auto; left: 8px; top: 114px; bottom: auto; max-width: calc(100vw - 150px); }
+
+  @media (orientation: portrait) {
+    #stickR { right: 16px; bottom: 186px; }
+    #dpad { left: 16px; bottom: 164px; }
+  }
 </style>
 </head>
 <body>
@@ -28,6 +67,7 @@
   <button id="sound" type="button">开启声音</button>
   <button id="fs" type="button">全屏</button>
   <button id="lock" type="button">鼠标视角</button>
+  <button id="touchbtn" type="button">虚拟按键</button>
   <button id="helpbtn" type="button">按键说明</button>
   <button id="reconnect" type="button">重连</button>
 </div>
@@ -35,7 +75,33 @@
 键盘：WASD 左摇杆 · 方向键 右摇杆
 J=A K=B U=X I=Y · Q=LB E=RB · Z=LT C=RT
 T/G/F/H=十字键上/下/左/右 · V=View M=Menu
-鼠标视角：点击“鼠标视角”锁定后移动鼠标控制右摇杆，左键=RT，右键=LT，Esc 退出。</div>
+鼠标视角：点击“鼠标视角”锁定后移动鼠标控制右摇杆，左键=RT，右键=LT，Esc 退出。
+手机/平板：点“虚拟按键”开关屏幕手柄；左/右摇杆可拖动，ABXY、十字键、LT/RT、LB/RB、View/Menu 支持多点触控。</div>
+
+<div id="touch" aria-hidden="true">
+  <div id="stickL" class="stick"><div class="knob"></div></div>
+  <div id="stickR" class="stick"><div class="knob"></div></div>
+  <div id="dpad">
+    <button type="button" data-btn="256" aria-label="十字键上">▲</button>
+    <button type="button" data-btn="512" aria-label="十字键下">▼</button>
+    <button type="button" data-btn="1024" aria-label="十字键左">◀</button>
+    <button type="button" data-btn="2048" aria-label="十字键右">▶</button>
+  </div>
+  <div id="abxy">
+    <button type="button" class="y" data-btn="128" aria-label="Y">Y</button>
+    <button type="button" class="b" data-btn="32" aria-label="B">B</button>
+    <button type="button" class="a" data-btn="16" aria-label="A">A</button>
+    <button type="button" class="x" data-btn="64" aria-label="X">X</button>
+  </div>
+  <div id="triggers">
+    <button type="button" data-trig="lt" aria-label="LT">LT</button>
+    <button type="button" data-trig="rt" aria-label="RT">RT</button>
+    <button type="button" data-btn="4096" aria-label="LB">LB</button>
+    <button type="button" data-btn="8192" aria-label="RB">RB</button>
+    <button type="button" data-btn="8" aria-label="View">View</button>
+    <button type="button" data-btn="4" aria-label="Menu">Menu</button>
+  </div>
+</div>
 <script src="/play.js"></script>
 </body>
 </html>

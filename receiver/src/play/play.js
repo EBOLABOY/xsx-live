@@ -129,6 +129,13 @@
       if (mouseState.left) rt = 65535;
       if (mouseState.right) lt = 65535;
     }
+    if (touchOn) {
+      b |= touchState.buttons;
+      if (touchState.lx || touchState.ly) { lx = touchState.lx; ly = touchState.ly; }
+      if (touchState.rx || touchState.ry) { rx = touchState.rx; ry = touchState.ry; }
+      if (touchState.lt) lt = Math.max(lt, touchState.lt);
+      if (touchState.rt) rt = Math.max(rt, touchState.rt);
+    }
     return { b, lx, ly, rx, ry, lt, rt };
   }
   const mouseState = { left: false, right: false };
@@ -161,7 +168,7 @@
       const pad = navigator.getGamepads ? Array.from(navigator.getGamepads()).find((p) => p && p.connected) : null;
       statsEl.textContent =
         `画面 ${out.w}×${out.h} · ${out.fps} fps · ${out.kbps} kbps\n` +
-        `丢包 ${out.loss} · RTT ${out.rtt === null ? '—' : out.rtt + ' ms'} · 输入 ${pad ? '手柄' : '键盘'}${locked ? '+鼠标' : ''}${inputOpen ? '' : '（通道未开）'}`;
+        `丢包 ${out.loss} · RTT ${out.rtt === null ? '—' : out.rtt + ' ms'} · 输入 ${pad ? '手柄' : (touchOn ? '虚拟按键' : '键盘')}${locked ? '+鼠标' : ''}${inputOpen ? '' : '（通道未开）'}`;
     } catch (_) {}
   }, 1000);
 
@@ -170,7 +177,103 @@
     if (PREVENT.has(e.code)) e.preventDefault();
   });
   window.addEventListener('keyup', (e) => { keys[e.code] = false; });
-  window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+  window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; resetTouchState(); });
+
+  // ---- On-screen gamepad (touch / pointer) ----
+  const touchLayer = $('touch');
+  const touchState = { lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0, buttons: 0 };
+  const touchHeld = new Map();
+  let touchOn = false;
+
+  function recomputeTouchButtons() {
+    let bits = 0, lt = 0, rt = 0;
+    for (const v of touchHeld.values()) {
+      if (v.kind === 'btn') bits |= v.bit;
+      else if (v.which === 'lt') lt = 65535; else rt = 65535;
+    }
+    touchState.buttons = bits; touchState.lt = lt; touchState.rt = rt;
+  }
+  function resetTouchState() {
+    touchHeld.clear();
+    touchState.lx = touchState.ly = touchState.rx = touchState.ry = touchState.lt = touchState.rt = touchState.buttons = 0;
+    document.querySelectorAll('#touch .down').forEach((el) => el.classList.remove('down'));
+    document.querySelectorAll('#touch .stick').forEach((el) => {
+      el.classList.remove('active');
+      const k = el.querySelector('.knob');
+      if (k) k.style.transform = 'translate(-50%,-50%)';
+    });
+  }
+  function setupStick(el, side) {
+    const knob = el.querySelector('.knob');
+    let pid = null;
+    const move = (e) => {
+      const r = el.getBoundingClientRect();
+      const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+      let dx = (e.clientX - cx) / (r.width * 0.36), dy = (e.clientY - cy) / (r.height * 0.36);
+      const len = Math.hypot(dx, dy);
+      if (len > 1) { dx /= len; dy /= len; }
+      const max = r.width * 0.30;
+      knob.style.transform = `translate(calc(-50% + ${dx * max}px), calc(-50% + ${dy * max}px))`;
+      const fx = deadzone(dx, 0.12), fy = deadzone(dy, 0.12);
+      if (side === 'L') { touchState.lx = axis(fx); touchState.ly = axis(fy); }
+      else { touchState.rx = axis(fx); touchState.ry = axis(fy); }
+    };
+    el.addEventListener('pointerdown', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      pid = e.pointerId;
+      try { el.setPointerCapture(pid); } catch (_) {}
+      el.classList.add('active');
+      move(e);
+    });
+    el.addEventListener('pointermove', (e) => { if (pid === null || e.pointerId !== pid) return; e.preventDefault(); move(e); });
+    const end = (e) => {
+      if (pid === null || e.pointerId !== pid) return;
+      pid = null;
+      el.classList.remove('active');
+      knob.style.transform = 'translate(-50%,-50%)';
+      if (side === 'L') { touchState.lx = 0; touchState.ly = 0; } else { touchState.rx = 0; touchState.ry = 0; }
+    };
+    el.addEventListener('pointerup', end);
+    el.addEventListener('pointercancel', end);
+    el.addEventListener('lostpointercapture', end);
+  }
+  setupStick($('stickL'), 'L');
+  setupStick($('stickR'), 'R');
+  document.querySelectorAll('#touch button[data-btn], #touch button[data-trig]').forEach((el) => {
+    const isBtn = el.dataset.btn !== undefined;
+    const val = isBtn ? Number(el.dataset.btn) : el.dataset.trig;
+    el.addEventListener('pointerdown', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      try { el.setPointerCapture(e.pointerId); } catch (_) {}
+      touchHeld.set(e.pointerId, isBtn ? { kind: 'btn', bit: val } : { kind: 'trig', which: val });
+      el.classList.add('down');
+      recomputeTouchButtons();
+    });
+    const up = (e) => {
+      if (!touchHeld.has(e.pointerId)) return;
+      touchHeld.delete(e.pointerId);
+      el.classList.remove('down');
+      recomputeTouchButtons();
+    };
+    el.addEventListener('pointerup', up);
+    el.addEventListener('pointercancel', up);
+    el.addEventListener('lostpointercapture', up);
+  });
+  function setTouch(on) {
+    touchOn = on;
+    touchLayer.style.display = on ? 'block' : 'none';
+    document.body.classList.toggle('touch-on', on);
+    const btn = $('touchbtn');
+    btn.textContent = on ? '虚拟按键：开' : '虚拟按键：关';
+    btn.classList.toggle('on', on);
+    if (!on) resetTouchState();
+    try { localStorage.setItem('xsx_touch', on ? '1' : '0'); } catch (_) {}
+  }
+  $('touchbtn').onclick = () => setTouch(!touchOn);
+  const savedTouch = (() => { try { return localStorage.getItem('xsx_touch'); } catch (_) { return null; } })();
+  const coarse = (window.matchMedia && matchMedia('(pointer: coarse)').matches) ||
+    ((navigator.maxTouchPoints || 0) > 0 && window.matchMedia && matchMedia('(hover: none)').matches);
+  setTouch(savedTouch !== null ? savedTouch === '1' : coarse);
 
   document.addEventListener('pointerlockchange', () => {
     locked = document.pointerLockElement === video;
@@ -182,7 +285,7 @@
   });
   document.addEventListener('mousedown', (e) => { if (locked) { if (e.button === 0) mouseState.left = true; if (e.button === 2) mouseState.right = true; } });
   document.addEventListener('mouseup', (e) => { if (e.button === 0) mouseState.left = false; if (e.button === 2) mouseState.right = false; });
-  document.addEventListener('contextmenu', (e) => { if (locked) e.preventDefault(); });
+  document.addEventListener('contextmenu', (e) => { if (locked || touchOn) e.preventDefault(); });
 
   $('sound').onclick = () => { video.muted = !video.muted; $('sound').textContent = video.muted ? '开启声音' : '静音'; video.play().catch(() => {}); };
   $('fs').onclick = () => { if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen().catch(() => {}); };
@@ -192,6 +295,6 @@
   video.addEventListener('loadedmetadata', refreshStatus);
   window.addEventListener('beforeunload', () => { destroyed = true; try { pc && pc.close(); } catch (_) {} });
 
-  window.__xsx = () => ({ state: pc && pc.connectionState, ice: pc && pc.iceConnectionState, dc: dc && dc.readyState, video: [video.videoWidth, video.videoHeight], stats: statsEl.textContent });
+  window.__xsx = () => ({ state: pc && pc.connectionState, ice: pc && pc.iceConnectionState, dc: dc && dc.readyState, video: [video.videoWidth, video.videoHeight], touch: touchOn, buttons: touchState.buttons, axes: [touchState.lx, touchState.ly, touchState.rx, touchState.ry], triggers: [touchState.lt, touchState.rt], stats: statsEl.textContent });
   connect();
 })();

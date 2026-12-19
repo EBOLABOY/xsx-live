@@ -174,6 +174,7 @@ docker compose logs -f receiver
   * 页面下发 HttpOnly + Secure 会话 Cookie 用于 `/play/offer` 鉴权，脚本客户端仍可用 `X-Play-Token`。
 * **HTTPS**：当 `STATE_DIR/tls/fullchain.pem` 与 `privkey.pem` 存在时自动启用 TLS；证书可用 acme.sh 通过 deSEC DNS-01 签发通配符证书并自动续期。
 * **输入**：支持浏览器 Gamepad API（需 HTTPS 安全上下文）、键盘映射（WASD 左摇杆、方向键右摇杆、J/K/U/I = A/B/X/Y、Q/E = LB/RB、Z/C = LT/RT、T/G/F/H 十字键、V/M = View/Menu）、鼠标视角（指针锁定，左键 RT、右键 LT）。
+* **虚拟按键（手机/平板）**：页面左下角按钮可随时切换“虚拟按键：开/关”，触屏设备（粗指针）首次打开自动开启，选择记在 `localStorage`。开启后显示屏幕手柄：左/右摇杆（拖动、自动回中）、ABXY、十字键、LT/RT、LB/RB、View/Menu，支持多点触控（可同时推摇杆并按 ABXY），无需额外 App，浏览器直接打开页面即可玩。
 * **码流直通**：视频直接以 Annex-B H.264 帧交给 str0m 打包，音频为原始 Opus 包；浏览器需支持 H.264 与 Opus（Chrome/Edge/Safari 均可）。
 * **媒体回程**：`/play/offer` 根据 TCP 连接的本端地址绑定 UDP 8443 媒体 socket，保证回程从同一 WAN 出口发出。
 * **注意**：默认无口令（知道域名即可访问并操控 Xbox）；如需限制访问可在前端增加访问码/反代鉴权。
