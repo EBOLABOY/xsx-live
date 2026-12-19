@@ -174,6 +174,8 @@ docker compose logs -f receiver
   * 页面下发 HttpOnly + Secure 会话 Cookie 用于 `/play/offer` 鉴权，脚本客户端仍可用 `X-Play-Token`。
 * **HTTPS**：当 `STATE_DIR/tls/fullchain.pem` 与 `privkey.pem` 存在时自动启用 TLS；证书可用 acme.sh 通过 deSEC DNS-01 签发通配符证书并自动续期。
 * **输入**：支持浏览器 Gamepad API（需 HTTPS 安全上下文）、键盘映射（WASD 左摇杆、方向键右摇杆、J/K/U/I = A/B/X/Y、Q/E = LB/RB、Z/C = LT/RT、T/G/F/H 十字键、V/M = View/Menu）、鼠标视角（指针锁定，左键 RT、右键 LT）。
+  * 虚拟手柄在握手完成后只发送一次 `gamepadChanged(wasAdded=true)` 并**全程保持已添加**，不再发送 `wasAdded=false`（参考实现 `kite` / `xbox-xcloud-player` 亦如此）；旧实现在握手后立即 added→removed→added，并在浏览器输入空闲 1.5 秒时再次移除手柄，会导致 Xbox 桌面/向导仍可操作但游戏内收不到手柄输入。
+  * 无浏览器操作时仍以约 1Hz 发送中性 38 字节手柄包（每 62 个 16ms tick 一次），保持虚拟手柄对前台游戏存活；收到 Xbox `WarningForBeingIdle` 时发送 `idle_pulse`（左摇杆 4096）后回中，不再当作断线处理。
 * **虚拟按键（手机/平板）**：页面左下角按钮可随时切换“虚拟按键：开/关”，触屏设备（粗指针）首次打开自动开启，选择记在 `localStorage`。开启后显示屏幕手柄：左/右摇杆（拖动、自动回中）、ABXY、十字键、LT/RT、LB/RB、View/Menu，支持多点触控（可同时推摇杆并按 ABXY），无需额外 App，浏览器直接打开页面即可玩。
 * **防误顶（单会话）**：同一时间只允许一个浏览器串流。管理页（8099）的“防误顶”开关对应 `control.json` 的 `busy_guard`（默认开启）：开启时，有人正在游玩期间新的 `/play/offer` 会返回 409 并提示“正在使用中：有人正在游玩，请稍后再试”；关闭后新连接会顶掉当前玩家。页面关闭/刷新时前端会调用 `/play/bye` 立即释放会话，服务端另有 15 秒无流量自动回收，避免残留会话挡住重连。
 * **码流直通**：视频直接以 Annex-B H.264 帧交给 str0m 打包，音频为原始 Opus 包；浏览器需支持 H.264 与 Opus（Chrome/Edge/Safari 均可）。

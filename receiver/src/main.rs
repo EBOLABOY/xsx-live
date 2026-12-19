@@ -25,6 +25,9 @@ const CHANNELS: [(&str, &str); 4] = [
     ("input", "1.0"),
 ];
 
+/// Idle gamepad cadence: one neutral report every 62 ticks (~1 s at 16 ms).
+const IDLE_FRAME_EVERY: u32 = 62;
+
 fn uuid() -> String {
     let mut b = [0u8; 16];
     getrandom::fill(&mut b).expect("OS randomness");
@@ -259,7 +262,13 @@ async fn receive(
     let mut last_keyframe = Instant::now();
     let mut gamepad = GamepadFrame::neutral();
     let mut input_seen: Option<Instant> = None;
-    let mut input_announced = false;
+    // Idle cadence (matches the reference client): while a browser is driving
+    // the gamepad send a full report every 16 ms; when nobody is driving it,
+    // still send a neutral report about once a second so the console keeps the
+    // virtual controller alive for the foreground game.
+    let mut idle_ticks: u32 = 0;
+    let mut was_input_active = false;
+    let mut input_frames = 0u64;
 
     let started = Instant::now();
     let mut vf = 0u64;
@@ -300,10 +309,12 @@ async fn receive(
                             handshake = true;
                             println!("XBOX_HANDSHAKE_ACK");
                             write_dc(&mut rtc, control, &protocol::control_authorization());
+                            // Keep the virtual gamepad added for the whole session.
+                            // The reference client sends gamepadChanged(added=true)
+                            // once here and never removes it; an immediate
+                            // added/removed/added cycle confuses the console's
+                            // game-input side (shell keeps working, games do not).
                             write_dc(&mut rtc, control, &protocol::gamepad_changed());
-                            let mut removed = protocol::gamepad_changed();
-                            removed.was_added = false;
-                            write_dc(&mut rtc, control, &removed);
                             let bytes = xsx_native::rtc::input::encode_client_metadata(input_seq, started.elapsed().as_secs_f64() * 1000.0);
                             input_seq = input_seq.wrapping_add(1);
                             if let Some(id) = input {
@@ -316,6 +327,21 @@ async fn receive(
                                 write_dc(&mut rtc, message, &m);
                             }
                             write_dc(&mut rtc, control, &protocol::keyframe_request());
+                        }
+                        InboundMsg::ServerDisconnect(protocol::DisconnectReason::WarningForBeingIdle { seconds_until_kick }) => {
+                            println!("XBOX_IDLE_WARNING seconds={seconds_until_kick}");
+                            // Micro-pulse then recentre: keeps the session alive
+                            // without registering as intentional input in games.
+                            let ts = started.elapsed().as_secs_f64() * 1000.0;
+                            for frame in [GamepadFrame::idle_pulse(), GamepadFrame::neutral()] {
+                                let bytes = encode_gamepad(&frame, input_seq, ts);
+                                input_seq = input_seq.wrapping_add(1);
+                                if let Some(id) = input {
+                                    if let Some(mut ch) = rtc.channel(id) {
+                                        let _ = ch.write(true, &bytes);
+                                    }
+                                }
+                            }
                         }
                         InboundMsg::ServerDisconnect(reason) => bail!("Server disconnected: {:?}", reason),
                         _ => {}
@@ -361,7 +387,7 @@ async fn receive(
             }
         };
         if last_print.elapsed() > Duration::from_secs(5) {
-            println!("MEDIA video_frames={} audio_packets={} video_bytes={} audio_bytes={} keyframes={}", vf, af, vb, ab, keyframes);
+            println!("MEDIA video_frames={} audio_packets={} video_bytes={} audio_bytes={} keyframes={} input_frames={}", vf, af, vb, ab, keyframes, input_frames);
             xsx_native::health::update(
                 if vf > 0 && af > 0 { "streaming" } else { "connecting" },
                 serde_json::json!({
@@ -371,6 +397,7 @@ async fn receive(
                     "video_bytes": vb,
                     "audio_bytes": ab,
                     "keyframes": keyframes,
+                    "input_frames": input_frames,
                     "elapsed_seconds": started.elapsed().as_secs(),
                     "lan_peer": xbox_ip.to_string()
                 }),
@@ -419,40 +446,38 @@ async fn receive(
                         write_dc(&mut rtc, control, &protocol::keyframe_request());
                         last_keyframe = Instant::now();
                     }
-                    // Empty-frame keepalive only while no play client is driving the gamepad.
-                    if !input_active(&input_seen) {
-                        if let Some(id) = input {
-                            let mut bytes = [0u8; 15];
-                            bytes[0..2].copy_from_slice(&2u16.to_le_bytes());
-                            bytes[2..6].copy_from_slice(&input_seq.to_le_bytes());
-                            bytes[6..14].copy_from_slice(&(started.elapsed().as_secs_f64() * 1000.0).to_le_bytes());
-                            input_seq = input_seq.wrapping_add(1);
-                            if let Some(mut ch) = rtc.channel(id) {
-                                let _ = ch.write(true, &bytes);
-                            }
-                        }
-                    }
                 }
             }
             _ = input_tick.tick() => {
                 if handshake {
-                    if input_active(&input_seen) {
-                        if !input_announced {
-                            write_dc(&mut rtc, control, &protocol::gamepad_changed());
-                            input_announced = true;
+                    let now_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let frame = if input_active(&input_seen) {
+                        was_input_active = true;
+                        idle_ticks = 0;
+                        gamepad.clone()
+                    } else {
+                        // Nobody is driving the gamepad: drop any held state so a
+                        // closed tab cannot leave a button stuck, and keep the
+                        // virtual controller ticking with a neutral report ~1 Hz.
+                        if was_input_active {
+                            was_input_active = false;
+                            gamepad = GamepadFrame::neutral();
+                            idle_ticks = IDLE_FRAME_EVERY;
                         }
-                        let bytes = encode_gamepad(&gamepad, input_seq, started.elapsed().as_secs_f64() * 1000.0);
-                        input_seq = input_seq.wrapping_add(1);
-                        if let Some(id) = input {
-                            if let Some(mut ch) = rtc.channel(id) {
-                                let _ = ch.write(true, &bytes);
-                            }
+                        idle_ticks += 1;
+                        if idle_ticks < IDLE_FRAME_EVERY {
+                            continue;
                         }
-                    } else if input_announced {
-                        let mut removed = protocol::gamepad_changed();
-                        removed.was_added = false;
-                        write_dc(&mut rtc, control, &removed);
-                        input_announced = false;
+                        idle_ticks = 0;
+                        GamepadFrame::neutral()
+                    };
+                    let bytes = encode_gamepad(&frame, input_seq, now_ms);
+                    input_seq = input_seq.wrapping_add(1);
+                    input_frames += 1;
+                    if let Some(id) = input {
+                        if let Some(mut ch) = rtc.channel(id) {
+                            let _ = ch.write(true, &bytes);
+                        }
                     }
                 }
             }
