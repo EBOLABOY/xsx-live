@@ -5,26 +5,52 @@ use std::{io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ControlState {
     pub enabled: bool,
+    /// Reject new play connections while someone is playing instead of
+    /// replacing the active session.
+    #[serde(default = "default_busy_guard")]
+    pub busy_guard: bool,
     pub revision: u64,
     pub updated_at: i64,
 }
+fn default_busy_guard() -> bool { true }
 impl Default for ControlState {
     fn default() -> Self {
-        Self { enabled: true, revision: 0, updated_at: chrono::Utc::now().timestamp() }
+        Self { enabled: true, busy_guard: true, revision: 0, updated_at: chrono::Utc::now().timestamp() }
     }
 }
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Action { Start, Stop, Restart }
+pub enum Action {
+    Start,
+    Stop,
+    Restart,
+    #[serde(rename = "guard_on")]
+    GuardOn,
+    #[serde(rename = "guard_off")]
+    GuardOff,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Command { pub action: Action }
 
 impl ControlState {
     pub fn apply(&self, action: Action) -> Self {
-        let enabled = !matches!(action, Action::Stop);
-        if enabled == self.enabled && !matches!(action, Action::Restart) { return self.clone(); }
-        Self { enabled, revision: self.revision.saturating_add(1), updated_at: chrono::Utc::now().timestamp() }
+        let enabled = match action {
+            Action::Start | Action::Restart => true,
+            Action::Stop => false,
+            Action::GuardOn | Action::GuardOff => self.enabled,
+        };
+        let busy_guard = match action {
+            Action::GuardOn => true,
+            Action::GuardOff => false,
+            Action::Start | Action::Stop | Action::Restart => self.busy_guard,
+        };
+        // Only stream start/stop/restart bumps revision (which restarts the
+        // Xbox session); toggling busy_guard must not interrupt a live stream.
+        let stream_changed = enabled != self.enabled || matches!(action, Action::Restart);
+        if !stream_changed && busy_guard == self.busy_guard { return self.clone(); }
+        let revision = if stream_changed { self.revision.saturating_add(1) } else { self.revision };
+        Self { enabled, busy_guard, revision, updated_at: chrono::Utc::now().timestamp() }
     }
     fn path() -> PathBuf {
         PathBuf::from(std::env::var("STATE_DIR").unwrap_or_else(|_| "/state".into())).join("control.json")
@@ -73,6 +99,21 @@ mod tests {
         let original = ControlState::default();
         let again = original.apply(Action::Restart);
         assert!(again.enabled); assert_eq!(again.revision, original.revision + 1);
+    }
+    #[test]
+    fn busy_guard_defaults_on_and_toggles() {
+        let original = ControlState::default();
+        assert!(original.busy_guard);
+        let off = original.apply(Action::GuardOff);
+        assert!(!off.busy_guard && off.enabled);
+        assert_eq!(off.revision, original.revision);
+        assert_eq!(off.apply(Action::GuardOff), off);
+        let on = off.apply(Action::GuardOn);
+        assert!(on.busy_guard && on.enabled);
+        assert_eq!(on.revision, original.revision);
+        // Old control.json without the field still loads with guard enabled.
+        let legacy: ControlState = serde_json::from_str(r#"{"enabled":true,"revision":7,"updated_at":1}"#).unwrap();
+        assert!(legacy.busy_guard);
     }
     #[test]
     fn rejects_arbitrary_actions_and_extra_fields() {

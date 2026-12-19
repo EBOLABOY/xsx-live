@@ -4,7 +4,7 @@ let data=null,csrf="",busy=false,previous=null,measuredFps=null,preview=null,toa
 const actionButtons=[...document.querySelectorAll("[data-action]")];
 function toast(message){byId("toast").textContent=message;byId("toast").hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>byId("toast").hidden=true,2800);}
 function duration(seconds){seconds=Math.max(0,Math.floor(seconds||0));const h=Math.floor(seconds/3600),m=Math.floor(seconds%3600/60),s=seconds%60;return h?[h,m,s].map(x=>String(x).padStart(2,"0")).join(":"):[m,s].map(x=>String(x).padStart(2,"0")).join(":");}
-function buttons(){const enabled=Boolean(data?.control?.enabled);byId("start").disabled=busy||!csrf||enabled;byId("stop").disabled=busy||!csrf||!enabled;byId("restart").disabled=busy||!csrf;}
+function buttons(){const enabled=Boolean(data?.control?.enabled);byId("start").disabled=busy||!csrf||enabled;byId("stop").disabled=busy||!csrf||!enabled;byId("restart").disabled=busy||!csrf;const guard=byId("guard");if(guard){const on=data?.control?.busy_guard!==false;guard.disabled=busy||!csrf;guard.textContent="防误顶："+(on?"已开启":"已关闭");guard.classList.toggle("primary",on);guard.classList.toggle("secondary",!on);}}
 function render(value){
  data=value;csrf=value.csrf_token||"";
  const receiver=value.receiver||{},control=value.control||{},details=receiver.details||{},media=value.media||{};
@@ -47,6 +47,17 @@ for(const button of actionButtons)button.addEventListener("click",async()=>{
   const action=button.dataset.action;
   await request("/api/control",{method:"POST",headers:{"Content-Type":"application/json","X-XSX-Token":csrf},body:JSON.stringify({action})});
   toast(action==="start"?"已开启接收，正在连接 XSX":action==="stop"?"正在停止接收，开关状态已保存":"正在重新连接 XSX");
+  await refresh();
+ }catch(e){toast(e.message||"操作失败，请刷新后重试");}
+ finally{busy=false;buttons();}
+});
+const guardButton=byId("guard");
+if(guardButton)guardButton.addEventListener("click",async()=>{
+ if(busy||!csrf)return;busy=true;buttons();
+ try{
+  const action=data?.control?.busy_guard===false?"guard_on":"guard_off";
+  await request("/api/control",{method:"POST",headers:{"Content-Type":"application/json","X-XSX-Token":csrf},body:JSON.stringify({action})});
+  toast(action==="guard_on"?"已开启防误顶：有人游玩时将拒绝新连接":"已关闭防误顶：新连接会接管当前玩家");
   await refresh();
  }catch(e){toast(e.message||"操作失败，请刷新后重试");}
  finally{busy=false;buttons();}

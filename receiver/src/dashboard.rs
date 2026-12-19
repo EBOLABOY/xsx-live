@@ -151,7 +151,7 @@ async fn handle(req: Request<Incoming>, app: Arc<App>) -> Result<Reply, Infallib
     if changed {
         if after.save().is_err() { return Ok(error(StatusCode::INTERNAL_SERVER_ERROR, "保存开关状态失败")); }
         app.control.send_replace(after.clone());
-        println!("CONTROL enabled={} revision={}",after.enabled,after.revision);
+        println!("CONTROL enabled={} busy_guard={} revision={}",after.enabled,after.busy_guard,after.revision);
     }
     Ok(json_response(if changed {StatusCode::ACCEPTED} else {StatusCode::OK},
         json!({"accepted":true,"changed":changed,"control":after})))

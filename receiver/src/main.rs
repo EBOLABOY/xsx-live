@@ -79,13 +79,14 @@ async fn main() -> Result<()> {
             println!("AUTO_ENABLE enabled=true revision={}", next.revision);
         }
     });
+    let control_for_play = control_tx.subscribe();
     xsx_native::dashboard::start(control_tx).await?;
 
     // Fan-out of received media to direct WebRTC play sessions, plus the
     // signal path (browser input / keyframe requests) back into this loop.
     let (media_tx, _) = broadcast::channel::<Media>(128);
     let (signal_tx, mut signal_rx) = mpsc::channel::<Signal>(256);
-    let hub = PlayHub::new(media_tx.clone(), signal_tx, auto_enable);
+    let hub = PlayHub::new(media_tx.clone(), signal_tx, auto_enable, control_for_play);
     play::start(hub.clone()).await?;
 
     loop {
@@ -128,6 +129,23 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Resolve when the control state changes in a way that must end the current
+/// Xbox session (paused, revision bumped by start/stop/restart). Pure
+/// busy_guard toggles are ignored so they never interrupt an active stream.
+async fn session_control_changed(
+    control: &mut tokio::sync::watch::Receiver<xsx_native::control::ControlState>,
+    revision: u64,
+) -> bool {
+    loop {
+        if control.changed().await.is_err() { return true; }
+        let relevant = {
+            let c = control.borrow();
+            !c.enabled || c.revision != revision
+        };
+        if relevant { return true; }
+    }
+}
+
 async fn run_session(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     mut control: tokio::sync::watch::Receiver<xsx_native::control::ControlState>,
@@ -156,7 +174,7 @@ async fn run_session(
     let (client, cfg) = tokio::select! {
         value = tokio::time::timeout(Duration::from_secs(170), setup) => value.context("Session setup timed out")??,
         _ = shutdown.changed() => return Ok(()),
-        _ = control.changed() => return Ok(())
+        _ = session_control_changed(&mut control, revision) => return Ok(())
     };
     let pulse_client = client.clone();
     let pulse_path = cfg.session_path.clone();
@@ -179,7 +197,7 @@ async fn run_session(
     let result = tokio::select! {
         value = receive(&client, &cfg.session_path, revision, media_tx, signal_rx) => value,
         _ = shutdown.changed() => { println!("STOP_REQUESTED"); Ok(()) },
-        _ = control.changed() => { println!("CONTROL_SESSION_END"); Ok(()) }
+        _ = session_control_changed(&mut control, revision) => { println!("CONTROL_SESSION_END"); Ok(()) }
     };
     keep_task.abort();
     let _ = keep_task.await;

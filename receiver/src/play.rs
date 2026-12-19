@@ -11,8 +11,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::{Bytes, Incoming}, header, server::conn::http1, service::service_fn, Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use std::{convert::Infallible, net::{IpAddr, SocketAddr}, path::PathBuf, sync::{Arc, Mutex as StdMutex}, time::{Duration, Instant}};
+use std::{convert::Infallible, net::{IpAddr, SocketAddr}, path::PathBuf, sync::{Arc, Mutex as StdMutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use str0m::{Candidate, Event, Input, Output, Rtc};
+use str0m::channel::ChannelId;
 use str0m::change::{SdpAnswer, SdpOffer};
 use str0m::format::{Codec, PayloadParams};
 use str0m::media::{MediaKind, MediaTime, Mid};
@@ -22,6 +23,7 @@ use rustls::ServerConfig;
 use rustls_pemfile::{certs, private_key};
 use std::{fs::File, io::BufReader};
 use tokio_rustls::TlsAcceptor;
+use crate::control::ControlState;
 use crate::rtc::input::GamepadFrame;
 
 pub const PLAY_PORT: u16 = 443;
@@ -104,19 +106,69 @@ fn reply(status: StatusCode, mime: &str, body: impl Into<Bytes>) -> Reply {
         .body(Full::new(body.into())).expect("valid response")
 }
 
+struct ActiveSession {
+    shutdown: watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+    client: String,
+    stopping: Arc<AtomicBool>,
+}
+
+/// Why an offer was not accepted.
+pub enum OfferError {
+    /// Another player is active and busy_guard is enabled.
+    Busy,
+    Failed(anyhow::Error),
+}
+impl std::fmt::Display for OfferError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OfferError::Busy => write!(f, "busy"),
+            OfferError::Failed(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct PlayHub {
     media: broadcast::Sender<Media>,
     signals: mpsc::Sender<Signal>,
     token: Arc<String>,
     enable: Arc<dyn Fn() + Send + Sync>,
-    current: Arc<StdMutex<Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)>>>,
+    control: watch::Receiver<ControlState>,
+    offer_lock: Arc<tokio::sync::Mutex<()>>,
+    current: Arc<StdMutex<Option<ActiveSession>>>,
 }
 
 impl PlayHub {
-    pub fn new(media: broadcast::Sender<Media>, signals: mpsc::Sender<Signal>, enable: Arc<dyn Fn() + Send + Sync>) -> Self {
+    pub fn new(
+        media: broadcast::Sender<Media>,
+        signals: mpsc::Sender<Signal>,
+        enable: Arc<dyn Fn() + Send + Sync>,
+        control: watch::Receiver<ControlState>,
+    ) -> Self {
         let token = load_token();
-        Self { media, signals, token: Arc::new(token), enable, current: Arc::new(StdMutex::new(None)) }
+        Self {
+            media,
+            signals,
+            token: Arc::new(token),
+            enable,
+            control,
+            offer_lock: Arc::new(tokio::sync::Mutex::new(())),
+            current: Arc::new(StdMutex::new(None)),
+        }
+    }
+
+    /// End the active session if it belongs to `client` (sent on pagehide /
+    /// unload so a reload frees the slot immediately).
+    pub fn bye(&self, client: &str) {
+        let g = self.current.lock().unwrap();
+        if let Some(a) = g.as_ref() {
+            if !a.handle.is_finished() && !client.is_empty() && a.client == client {
+                a.stopping.store(true, Ordering::SeqCst);
+                let _ = a.shutdown.send(true);
+                println!("PLAY bye client={}", &client[..client.len().min(8)]);
+            }
+        }
     }
 
     pub fn token(&self) -> &str { self.token.as_str() }
@@ -129,7 +181,8 @@ impl PlayHub {
     /// address the browser reached (so the media socket's source prefix
     /// matches the ingress prefix -> policy routing sends replies out the
     /// same WAN).
-    pub async fn offer(&self, sdp: &str, local: SocketAddr) -> Result<String> {
+    pub async fn offer(&self, sdp: &str, local: SocketAddr, client: &str) -> Result<String, OfferError> {
+        let _serial = self.offer_lock.lock().await;
         self.request_enable();
         let ip = match local.ip() {
             IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
@@ -137,11 +190,29 @@ impl PlayHub {
         };
         let media_port = std::env::var("PLAY_MEDIA_PORT").ok().and_then(|v| v.parse::<u16>().ok()).unwrap_or(MEDIA_PORT);
         let media_addr = SocketAddr::new(ip, media_port);
-        let old = self.current.lock().unwrap().take();
-        if let Some((tx, mut handle)) = old {
-            let _ = tx.send(true);
-            if tokio::time::timeout(Duration::from_secs(1), &mut handle).await.is_err() {
-                handle.abort();
+        let guard = { self.control.borrow().busy_guard };
+        let old = {
+            let mut g = self.current.lock().unwrap();
+            if let Some(a) = g.as_ref() {
+                if !a.handle.is_finished() {
+                    // Same page reconnecting, a session already shutting down
+                    // (pagehide), or guard disabled -> allow replacement.
+                    let replaceable = a.client == client || a.stopping.load(Ordering::SeqCst) || !guard;
+                    if !replaceable {
+                        return Err(OfferError::Busy);
+                    }
+                }
+            }
+            g.take()
+        };
+        if let Some(a) = old {
+            if !a.handle.is_finished() {
+                let _ = a.shutdown.send(true);
+                let mut handle = a.handle;
+                if tokio::time::timeout(Duration::from_secs(1), &mut handle).await.is_err() {
+                    handle.abort();
+                    let _ = handle.await;
+                }
             }
         }
         let (answer_tx, answer_rx) = oneshot::channel::<Result<String, String>>();
@@ -154,12 +225,17 @@ impl PlayHub {
                 println!("PLAY session ended: {e:#}");
             }
         });
-        *self.current.lock().unwrap() = Some((shutdown_tx, handle));
+        *self.current.lock().unwrap() = Some(ActiveSession {
+            shutdown: shutdown_tx,
+            handle,
+            client: client.to_owned(),
+            stopping: Arc::new(AtomicBool::new(false)),
+        });
         match tokio::time::timeout(Duration::from_secs(5), answer_rx).await {
             Ok(Ok(Ok(answer))) => Ok(answer),
-            Ok(Ok(Err(e))) => bail!("{e}"),
-            Ok(Err(_)) => bail!("session aborted"),
-            Err(_) => bail!("session setup timed out"),
+            Ok(Ok(Err(e))) => Err(OfferError::Failed(anyhow!(e))),
+            Ok(Err(_)) => Err(OfferError::Failed(anyhow!("session aborted"))),
+            Err(_) => Err(OfferError::Failed(anyhow!("session setup timed out"))),
         }
     }
 }
@@ -318,22 +394,24 @@ async fn handle(req: Request<Incoming>, hub: PlayHub, local: Option<SocketAddr>,
             _ => return Ok(reply(StatusCode::NOT_FOUND, "text/plain; charset=utf-8", "not found")),
         }
     }
+    if req.method() == Method::POST && path == "/play/bye" {
+        if !authorized(&req, &hub) {
+            return Ok(reply(StatusCode::FORBIDDEN, "text/plain; charset=utf-8", "bad token"));
+        }
+        let client = req.headers().get("x-play-client").and_then(|v| v.to_str().ok()).unwrap_or("");
+        hub.bye(client);
+        return Ok(reply(StatusCode::OK, "text/plain; charset=utf-8", "bye"));
+    }
     if req.method() != Method::POST || path != "/play/offer" {
         return Ok(reply(StatusCode::METHOD_NOT_ALLOWED, "text/plain; charset=utf-8", "method not allowed"));
     }
-    // The page is served with an HttpOnly session cookie; the explicit
-    // X-Play-Token header remains supported for scripted clients.
-    let header_ok = req.headers().get("x-play-token").and_then(|v| v.to_str().ok()) == Some(hub.token());
-    let cookie_name = format!("xsx_play={}", hub.token());
-    let cookie_ok = req.headers().get_all(header::COOKIE).iter()
-        .filter_map(|v| v.to_str().ok())
-        .any(|s| s.split(';').any(|p| p.trim() == cookie_name));
-    if !header_ok && !cookie_ok {
+    if !authorized(&req, &hub) {
         return Ok(reply(StatusCode::FORBIDDEN, "text/plain; charset=utf-8", "bad token"));
     }
     let Some(local) = local else {
         return Ok(reply(StatusCode::INTERNAL_SERVER_ERROR, "text/plain; charset=utf-8", "no local address"));
     };
+    let client = req.headers().get("x-play-client").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
     let body = match Limited::new(req.into_body(), 65536).collect().await {
         Ok(v) => v.to_bytes(),
         Err(_) => return Ok(reply(StatusCode::PAYLOAD_TOO_LARGE, "text/plain; charset=utf-8", "offer too large")),
@@ -342,13 +420,27 @@ async fn handle(req: Request<Incoming>, hub: PlayHub, local: Option<SocketAddr>,
         Ok(v) => v,
         Err(_) => return Ok(reply(StatusCode::BAD_REQUEST, "text/plain; charset=utf-8", "offer not utf-8")),
     };
-    match hub.offer(sdp, local).await {
+    match hub.offer(sdp, local, &client).await {
         Ok(answer) => Ok(reply(StatusCode::OK, "application/sdp", answer)),
-        Err(e) => {
+        Err(OfferError::Busy) => {
+            println!("PLAY offer rejected: busy");
+            Ok(reply(StatusCode::CONFLICT, "text/plain; charset=utf-8", "正在使用中：有人正在游玩，请稍后再试"))
+        }
+        Err(OfferError::Failed(e)) => {
             println!("PLAY offer failed: {e:#}");
             Ok(reply(StatusCode::INTERNAL_SERVER_ERROR, "text/plain; charset=utf-8", format!("{e:#}")))
         }
     }
+}
+
+// The page is served with an HttpOnly session cookie; the explicit
+// X-Play-Token header remains supported for scripted clients.
+fn authorized(req: &Request<Incoming>, hub: &PlayHub) -> bool {
+    let header_ok = req.headers().get("x-play-token").and_then(|v| v.to_str().ok()) == Some(hub.token());
+    let cookie_name = format!("xsx_play={}", hub.token());
+    header_ok || req.headers().get_all(header::COOKIE).iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|s| s.split(';').any(|p| p.trim() == cookie_name))
 }
 
 async fn session(
@@ -397,6 +489,10 @@ async fn session(
     let mut a_base: Option<MediaTime> = None;
     let mut last_warn = Instant::now() - Duration::from_secs(60);
     let started = Instant::now();
+    let mut last_rx = Instant::now();
+    let mut input_channel: Option<ChannelId> = None;
+    let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
+    idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut buf = vec![0u8; 65536];
 
     loop {
@@ -408,6 +504,7 @@ async fn session(
                 Output::Event(ev) => match ev {
                     Event::Connected => {
                         connected = true;
+                        last_rx = Instant::now();
                         println!("PLAY connected media={local} after={:.2}s", started.elapsed().as_secs_f64());
                         let _ = signals.try_send(Signal::Keyframe);
                     }
@@ -419,7 +516,10 @@ async fn session(
                             MediaKind::Audio => audio_mid = Some(ma.mid),
                         }
                     }
-                    Event::ChannelOpen(_id, label) => println!("PLAY channel {label}"),
+                    Event::ChannelOpen(id, label) => {
+                        println!("PLAY channel {label}");
+                        if label == "input" { input_channel = Some(id); }
+                    }
                     Event::ChannelData(cd) => {
                         if let Ok(input) = serde_json::from_slice::<WireInput>(&cd.data) {
                             let _ = signals.try_send(Signal::Input(input.into_frame()));
@@ -448,9 +548,16 @@ async fn session(
         tokio::select! {
             r = udp.recv_from(&mut buf) => {
                 if let Ok((n, src)) = r {
+                    last_rx = Instant::now();
                     if let Ok(recv) = Receive::new(Protocol::Udp, src, local, &buf[..n]) {
                         rtc.handle_input(Input::Receive(Instant::now(), recv)).map_err(|e| anyhow!("input: {e}"))?;
                     }
+                }
+            }
+            _ = idle_tick.tick() => {
+                if connected && last_rx.elapsed() > Duration::from_secs(15) {
+                    println!("PLAY idle timeout media={local} idle={:.1}s", last_rx.elapsed().as_secs_f64());
+                    break;
                 }
             }
             _ = tokio::time::sleep_until(tokio::time::Instant::from_std(timeout)) => {
@@ -463,7 +570,24 @@ async fn session(
                     Err(broadcast::error::RecvError::Closed) => {}
                 }
             }
-            _ = shutdown.changed() => break,
+            _ = shutdown.changed() => {
+                // Tell the browser it was replaced so it closes its peer
+                // connection and stops sending UDP packets to this port.
+                if let Some(mut ch) = input_channel.and_then(|id| rtc.channel(id)) {
+                    // Text frame (binary=false) so the page receives a string.
+                    let written = ch.write(false, br#"{"type":"replaced"}"#);
+                    println!("PLAY notify replaced client written={:?}", written.is_ok());
+                    for _ in 0..8 {
+                        match rtc.poll_output() {
+                            Ok(Output::Transmit(t)) => { let _ = udp.send_to(&t.contents, t.destination).await; }
+                            Ok(Output::Event(_)) => continue,
+                            _ => break,
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                break;
+            }
         }
     }
     Ok(())

@@ -12,8 +12,19 @@
 
   let pc = null, dc = null, inputOpen = false, connected = false, destroyed = false;
   let lastStats = null, lastBytes = 0, lastPacketsLost = 0, lastTs = 0;
-  let mouseDx = 0, mouseDy = 0, locked = false;
+  let mouseDx = 0, mouseDy = 0, locked = false, kicked = false;
   const keys = Object.create(null);
+  const clientId = (globalThis.crypto && typeof crypto.randomUUID === 'function')
+    ? crypto.randomUUID()
+    : (Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10));
+  let byeSent = false;
+  function sendBye() {
+    if (byeSent) return;
+    byeSent = true;
+    try {
+      fetch('/play/bye', { method: 'POST', headers: { 'X-Play-Client': clientId }, credentials: 'same-origin', keepalive: true }).catch(() => {});
+    } catch (_) {}
+  }
 
   function setStatus(text, cls) { statusEl.textContent = text; statusEl.className = cls || ''; }
 
@@ -29,6 +40,7 @@
 
   async function connect() {
     if (pc) { try { pc.close(); } catch (_) {} }
+    kicked = false;
     inputOpen = false; connected = false; lastBytes = 0; lastPacketsLost = 0; lastTs = 0;
     setStatus('正在建立 WebRTC…', 'warn');
     pc = new RTCPeerConnection({ iceServers: [] });
@@ -43,6 +55,20 @@
     dc = pc.createDataChannel('input', { ordered: false, maxRetransmits: 0 });
     dc.onopen = () => { inputOpen = true; refreshStatus(); };
     dc.onclose = () => { inputOpen = false; refreshStatus(); };
+    dc.onmessage = async (ev) => {
+      try {
+        let text = ev.data;
+        if (typeof text !== 'string') {
+          text = (text instanceof Blob) ? await text.text() : new TextDecoder().decode(text);
+        }
+        const m = JSON.parse(text);
+        if (m && m.type === 'replaced') {
+          kicked = true;
+          setStatus('连接已被新连接接管', 'warn');
+          try { pc && pc.close(); } catch (_) {}
+        }
+      } catch (_) {}
+    };
     const remoteStream = new MediaStream();
     pc.ontrack = (ev) => {
       if (!remoteStream.getTracks().some((t) => t.id === ev.track.id)) remoteStream.addTrack(ev.track);
@@ -51,6 +77,7 @@
     };
     pc.onconnectionstatechange = () => {
       connected = pc.connectionState === 'connected';
+      if (kicked) return;
       if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected' || pc.connectionState === 'closed') {
         setStatus('连接已断开：' + pc.connectionState, 'bad');
       } else refreshStatus();
@@ -61,11 +88,16 @@
       await waitIce(pc, 1500);
       const resp = await fetch('/play/offer', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/sdp' },
+        headers: { 'Content-Type': 'application/sdp', 'X-Play-Client': clientId },
         credentials: 'same-origin',
         body: pc.localDescription.sdp,
       });
-      if (!resp.ok) { setStatus('协商失败：' + (await resp.text()), 'bad'); return; }
+      if (!resp.ok) {
+        const msg = await resp.text();
+        if (resp.status === 409) { setStatus(msg, 'warn'); }
+        else { setStatus('协商失败：' + msg, 'bad'); }
+        return;
+      }
       const answer = await resp.text();
       await pc.setRemoteDescription({ type: 'answer', sdp: answer });
       refreshStatus();
@@ -293,7 +325,8 @@
   $('helpbtn').onclick = () => { const h = $('help'); h.style.display = h.style.display === 'block' ? 'none' : 'block'; };
   $('reconnect').onclick = () => { connect(); };
   video.addEventListener('loadedmetadata', refreshStatus);
-  window.addEventListener('beforeunload', () => { destroyed = true; try { pc && pc.close(); } catch (_) {} });
+  window.addEventListener('pagehide', sendBye);
+  window.addEventListener('beforeunload', () => { destroyed = true; sendBye(); try { pc && pc.close(); } catch (_) {} });
 
   window.__xsx = () => ({ state: pc && pc.connectionState, ice: pc && pc.iceConnectionState, dc: dc && dc.readyState, video: [video.videoWidth, video.videoHeight], touch: touchOn, buttons: touchState.buttons, axes: [touchState.lx, touchState.ly, touchState.rx, touchState.ry], triggers: [touchState.lt, touchState.rt], stats: statsEl.textContent });
   connect();
